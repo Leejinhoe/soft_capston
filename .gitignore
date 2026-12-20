@@ -62,3 +62,7 @@ backend/__pycache__/
 /output/
 /tmp/
 /assets/characters/motion_sheets/generated*/
+
+# Local Colab and backend credentials
+.env
+**/.env

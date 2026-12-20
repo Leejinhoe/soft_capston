@@ -7,17 +7,24 @@ import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:record/record.dart';
 
-import 'main.dart';
+import 'app_theme.dart';
 import 'character_chat_page.dart';
 import 'letter_page.dart';
+import 'main_screen.dart';
 import 'models/app_state.dart';
 import 'models/story_model.dart';
 import 'models/story_video.dart';
 import 'psych_page.dart';
+import 'services/api_service.dart';
 import 'services/db_service.dart';
+import 'services/minho_story_replay.dart';
+import 'services/minho_demo_words.dart';
+import 'services/local_narration.dart';
+import 'utils/korean_word_normalizer.dart';
 import 'widgets/story_cast_widget.dart';
 import 'widgets/story_character_animation.dart';
 import 'widgets/story_video_player.dart';
+import 'widgets/voice_name_dialog.dart';
 
 enum _NarrationTarget { currentChapter, fullStory }
 
@@ -47,9 +54,8 @@ class StoryPage extends StatefulWidget {
 }
 
 class _StoryPageState extends State<StoryPage> {
-  bool _assemblingStoryVideo = false;
-  String? _assemblyStatus;
   bool _showVocab = false;
+  final Set<int> _playingChapterVideos = {};
   final _scrollCtrl = ScrollController();
   final AudioPlayer _narrationPlayer = AudioPlayer();
   final AudioRecorder _voiceRecorder = AudioRecorder();
@@ -57,32 +63,98 @@ class _StoryPageState extends State<StoryPage> {
   StreamSubscription<Uint8List>? _voiceRecordingSubscription;
   final BytesBuilder _voicePcm = BytesBuilder(copy: false);
   Timer? _voiceRecordingTimer;
+  Timer? _journeyVideoStatusPoller;
   int _ttsRequestNumber = 0;
 
   bool _ttsReady = false;
   bool _ttsInitializing = true;
   bool _ttsSpeaking = false;
   bool _isRecordingVoice = false;
+  bool _voiceRecordStarting = false;
+  bool _voiceSaving = false;
+  int _voiceRevision = 0;
   int _voiceRecordSeconds = 0;
   Uint8List? _recordedVoiceWav;
+  List<Map<String, String>> _voiceSamples = [];
+  String _selectedVoiceId = 'default';
   String _ttsStatus = '낭독 준비 중';
+  bool _assemblingVideo = false;
   _NarrationTarget? _activeNarrationTarget;
 
   @override
   void initState() {
     super.initState();
     _initTts();
+    _restoreVoiceSample();
+    _startJourneyVideoStatusPolling();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       final state = context.read<AppState>();
       final story = widget.preloadedStory ?? state.currentStory;
-      if (story != null) state.restoreMediaJobs(story);
+      if (story != null) {
+        state.restoreMediaJobs(story);
+        if (story.hasReachedEnding && story.dbStoryId != null) {
+          unawaited(state.refreshStoryJourneyVideoStatus(story));
+        }
+      }
     });
+  }
+
+  void _startJourneyVideoStatusPolling() {
+    _journeyVideoStatusPoller?.cancel();
+    _journeyVideoStatusPoller = Timer.periodic(const Duration(seconds: 5), (_) {
+      if (!mounted) return;
+      final state = context.read<AppState>();
+      final story = widget.preloadedStory ?? state.currentStory;
+      if (story == null || !story.hasReachedEnding || story.dbStoryId == null) {
+        return;
+      }
+      if (story.assembledVideoStatus == 'completed' ||
+          story.assembledVideoStatus == 'failed') {
+        _journeyVideoStatusPoller?.cancel();
+        return;
+      }
+      unawaited(state.refreshStoryJourneyVideoStatus(story));
+    });
+  }
+
+  Future<void> _restoreVoiceSample() async {
+    final userId = context.read<AppState>().currentUserId;
+    if (userId == null || userId.isEmpty) return;
+    final revision = _voiceRevision;
+    try {
+      final data = await DbService.listVoiceSamples();
+      final samples = (data['items'] as List? ?? const [])
+          .whereType<Map>()
+          .map((item) => {'id': '${item['id']}', 'name': '${item['name']}'})
+          .toList();
+      final selected = data['selected_id']?.toString() ?? 'default';
+      final wav = selected == 'default'
+          ? null
+          : await DbService.loadVoiceSampleById(selected);
+      if (!mounted ||
+          revision != _voiceRevision ||
+          context.read<AppState>().currentUserId != userId) {
+        return;
+      }
+      setState(() {
+        _voiceSamples = samples;
+        _selectedVoiceId = selected;
+        _recordedVoiceWav = wav;
+        _ttsStatus = wav == null ? '기본 목소리를 사용해요.' : '저장한 목소리를 불러왔어요.';
+      });
+    } catch (_) {
+      if (mounted && revision == _voiceRevision) {
+        setState(() => _ttsStatus = '저장한 목소리를 불러오지 못했어요.');
+      }
+    }
   }
 
   @override
   void dispose() {
+    stopLocalNarration();
     _ttsRequestNumber++;
+    _journeyVideoStatusPoller?.cancel();
     _ttsCompletionSubscription?.cancel();
     _voiceRecordingTimer?.cancel();
     _voiceRecordingSubscription?.cancel();
@@ -167,12 +239,25 @@ class _StoryPageState extends State<StoryPage> {
   }
 
   Future<void> _startVoiceRecording() async {
+    if (_voiceRecordStarting || _isRecordingVoice) return;
+    _voiceRevision++;
+    var step = 'permission';
+    setState(() {
+      _voiceRecordStarting = true;
+      _ttsStatus = '마이크 권한을 확인하고 있어요. 브라우저의 권한 요청을 확인해 주세요.';
+    });
     try {
       if (!await _voiceRecorder.hasPermission()) {
         throw Exception('마이크 권한이 필요해요. 브라우저 또는 기기 설정에서 허용해 주세요.');
       }
 
+      if (!mounted) return;
+      step = 'stop_player';
+      setState(() => _ttsStatus = '마이크를 준비하고 있어요...');
       await _stopTts();
+      if (!mounted) return;
+      setState(() => _ttsStatus = '마이크를 켜고 있어요...');
+      step = 'start_stream';
       _voicePcm.clear();
       _voiceRecordSeconds = 0;
       final stream = await _voiceRecorder.startStream(
@@ -182,9 +267,14 @@ class _StoryPageState extends State<StoryPage> {
           numChannels: 1,
         ),
       );
+      if (!mounted) {
+        await _voiceRecorder.stop();
+        return;
+      }
       _voiceRecordingSubscription = stream.listen(
         _voicePcm.add,
         onError: (Object error) {
+          debugPrint('[voice_record] stream_error: ${error.runtimeType}');
           if (!mounted) return;
           setState(() {
             _isRecordingVoice = false;
@@ -210,11 +300,16 @@ class _StoryPageState extends State<StoryPage> {
         _ttsStatus = '내 목소리를 녹음하고 있어요 (00:00 / 00:20)';
       });
     } catch (error) {
+      debugPrint(
+        '[voice_record] start_failed step=$step type=${error.runtimeType}',
+      );
       if (!mounted) return;
       setState(() {
         _isRecordingVoice = false;
         _ttsStatus = '녹음을 시작하지 못했어요: $error';
       });
+    } finally {
+      if (mounted) setState(() => _voiceRecordStarting = false);
     }
   }
 
@@ -234,11 +329,56 @@ class _StoryPageState extends State<StoryPage> {
       final wav = _pcm16ToWav(pcm);
       if (!mounted) return;
       setState(() {
-        _recordedVoiceWav = wav;
         _isRecordingVoice = false;
-        _ttsStatus = '내 목소리 샘플이 준비됐어요. 낭독 버튼을 눌러 들어보세요.';
+        _voiceSaving = true;
+        _ttsStatus = '목소리 이름을 입력해 주세요.';
       });
+      try {
+        final name = await showVoiceNameDialog(
+          context,
+          initialName: '내 목소리 ${_voiceSamples.length + 1}',
+        );
+        if (!mounted) return;
+        if (name == null) {
+          setState(() => _ttsStatus = '녹음 저장을 취소했어요.');
+          return;
+        }
+        setState(() => _ttsStatus = '목소리를 계정에 저장하고 있어요.');
+        final id = await DbService.addVoiceSample(wav, name);
+        try {
+          await DbService.selectVoiceSample(id);
+        } catch (_) {
+          if (mounted) {
+            setState(() {
+              _voiceSamples = [
+                ..._voiceSamples,
+                {'id': id, 'name': name},
+              ];
+              _ttsStatus = '녹음은 저장됐지만 선택하지 못했어요. 목록에서 다시 선택해 주세요.';
+            });
+          }
+          return;
+        }
+        if (mounted) {
+          setState(() {
+            _voiceSamples = [
+              ..._voiceSamples,
+              {'id': id, 'name': name},
+            ];
+            _selectedVoiceId = id;
+            _recordedVoiceWav = wav;
+            _ttsStatus = '목소리를 저장했어요. 다음에도 사용할 수 있어요.';
+          });
+        }
+      } catch (_) {
+        if (mounted) {
+          setState(() => _ttsStatus = '목소리 저장에 실패했어요. 다시 녹음해 주세요.');
+        }
+      } finally {
+        if (mounted) setState(() => _voiceSaving = false);
+      }
     } catch (error) {
+      debugPrint('[voice_record] stop_failed type=${error.runtimeType}');
       if (!mounted) return;
       setState(() {
         _isRecordingVoice = false;
@@ -249,6 +389,80 @@ class _StoryPageState extends State<StoryPage> {
 
   Future<void> _toggleVoiceRecording() {
     return _isRecordingVoice ? _stopVoiceRecording() : _startVoiceRecording();
+  }
+
+  Future<void> _deleteVoiceSample() async {
+    if (_voiceSaving || _selectedVoiceId == 'default') return;
+    setState(() => _voiceSaving = true);
+    try {
+      final deletedId = _selectedVoiceId;
+      await DbService.deleteVoiceSampleById(deletedId);
+      if (!mounted) return;
+      _voiceRevision++;
+      setState(() {
+        _recordedVoiceWav = null;
+        _voiceSamples.removeWhere((sample) => sample['id'] == deletedId);
+        _selectedVoiceId = 'default';
+        _ttsStatus = '저장한 목소리를 삭제했어요.';
+      });
+    } catch (_) {
+      if (mounted) setState(() => _ttsStatus = '목소리를 삭제하지 못했어요. 다시 시도해 주세요.');
+    } finally {
+      if (mounted) setState(() => _voiceSaving = false);
+    }
+  }
+
+  Future<void> _renameVoiceSample() async {
+    if (_voiceSaving || _selectedVoiceId == 'default') return;
+    final id = _selectedVoiceId;
+    final matches = _voiceSamples.where((sample) => sample['id'] == id);
+    if (matches.isEmpty) return;
+    setState(() => _voiceSaving = true);
+    try {
+      final name = await showVoiceNameDialog(
+        context,
+        initialName: matches.first['name'] ?? '',
+        title: '목소리 이름 변경',
+      );
+      if (!mounted || name == null) return;
+      await DbService.renameVoiceSample(id, name);
+      if (!mounted) return;
+      setState(() {
+        _voiceSamples = _voiceSamples
+            .map(
+              (sample) =>
+                  sample['id'] == id ? {...sample, 'name': name} : sample,
+            )
+            .toList();
+        _ttsStatus = '목소리 이름을 변경했어요.';
+      });
+    } catch (_) {
+      if (mounted) setState(() => _ttsStatus = '목소리 이름을 변경하지 못했어요.');
+    } finally {
+      if (mounted) setState(() => _voiceSaving = false);
+    }
+  }
+
+  Future<void> _selectVoiceSample(String id) async {
+    if (_voiceSaving || _isRecordingVoice) return;
+    final revision = ++_voiceRevision;
+    setState(() => _voiceSaving = true);
+    try {
+      final wav = id == 'default'
+          ? null
+          : await DbService.loadVoiceSampleById(id);
+      await DbService.selectVoiceSample(id);
+      if (!mounted || revision != _voiceRevision) return;
+      setState(() {
+        _selectedVoiceId = id;
+        _recordedVoiceWav = wav;
+        _ttsStatus = wav == null ? '기본 목소리를 사용해요.' : '선택한 목소리를 사용해요.';
+      });
+    } catch (_) {
+      if (mounted) setState(() => _ttsStatus = '목소리를 선택하지 못했어요.');
+    } finally {
+      if (mounted) setState(() => _voiceSaving = false);
+    }
   }
 
   Future<void> _speakText(String text, _NarrationTarget target) async {
@@ -263,20 +477,26 @@ class _StoryPageState extends State<StoryPage> {
       );
       return;
     }
-    if (_recordedVoiceWav == null) {
-      if (!mounted) return;
-      setState(() {
-        _ttsStatus = '내 목소리로 읽으려면 먼저 3초 이상 녹음해 주세요';
-      });
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('먼저 "내 목소리 녹음"으로 3초 이상 녹음해 주세요.')),
-      );
-      return;
-    }
-
     final requestNumber = ++_ttsRequestNumber;
     await _narrationPlayer.stop();
     if (!mounted) return;
+    final story =
+        widget.preloadedStory ?? context.read<AppState>().currentStory;
+    if (story != null && MinhoStoryReplay.isReplay(story)) {
+      setState(() {
+        _activeNarrationTarget = target;
+        _ttsSpeaking = true;
+        _ttsStatus = '재생 중';
+      });
+      final success = await speakLocally(cleaned);
+      if (!mounted || requestNumber != _ttsRequestNumber) return;
+      setState(() {
+        _ttsSpeaking = false;
+        _activeNarrationTarget = null;
+        _ttsStatus = success ? '낭독이 끝났어요' : '낭독을 재생할 수 없어요.';
+      });
+      return;
+    }
     setState(() {
       _activeNarrationTarget = target;
       _ttsSpeaking = false;
@@ -287,6 +507,7 @@ class _StoryPageState extends State<StoryPage> {
       final audioBytes = await DbService.synthesizeNarration(
         cleaned,
         speakerWav: _recordedVoiceWav,
+        voiceGender: 'female',
       );
       if (!mounted || requestNumber != _ttsRequestNumber) return;
       setState(() {
@@ -296,10 +517,7 @@ class _StoryPageState extends State<StoryPage> {
       if (!mounted || requestNumber != _ttsRequestNumber) return;
       setState(() {
         _ttsSpeaking = true;
-        final scope = target == _NarrationTarget.fullStory ? '전체 이야기' : '현재 장';
-        _ttsStatus = _recordedVoiceWav == null
-            ? '$scope을 읽는 중'
-            : '내 목소리로 $scope을 읽는 중';
+        _ttsStatus = '재생 중';
       });
     } catch (error) {
       if (!mounted || requestNumber != _ttsRequestNumber) return;
@@ -313,6 +531,7 @@ class _StoryPageState extends State<StoryPage> {
 
   Future<void> _stopTts() async {
     _ttsRequestNumber++;
+    stopLocalNarration();
     await _narrationPlayer.stop();
     if (!mounted) return;
     setState(() {
@@ -341,7 +560,7 @@ class _StoryPageState extends State<StoryPage> {
 
     if (story == null) {
       return Scaffold(
-        backgroundColor: AppColors.bg,
+        backgroundColor: AppColors.pageBackground,
         body: Center(
           child: Column(
             mainAxisAlignment: MainAxisAlignment.center,
@@ -364,9 +583,9 @@ class _StoryPageState extends State<StoryPage> {
     }
     if (story.chapters.isEmpty) {
       return Scaffold(
-        backgroundColor: AppColors.bg,
+        backgroundColor: AppColors.pageBackground,
         appBar: AppBar(
-          backgroundColor: AppColors.bg,
+          backgroundColor: AppColors.pageBackground,
           foregroundColor: Colors.white,
           title: Text(story.initialPrompt),
         ),
@@ -380,7 +599,15 @@ class _StoryPageState extends State<StoryPage> {
     }
 
     return Scaffold(
-      backgroundColor: AppColors.bg,
+      backgroundColor: AppColors.pageBackground,
+      bottomNavigationBar: HyeonlimBottomNav(
+        selectedIndex: 1,
+        onTap: (index) {
+          if (index == 1) return;
+          state.selectMainTab(index);
+          Navigator.of(context).popUntil((route) => route.isFirst);
+        },
+      ),
       body: Stack(
         children: [
           _buildBackground(),
@@ -393,37 +620,46 @@ class _StoryPageState extends State<StoryPage> {
                     controller: _scrollCtrl,
                     slivers: [
                       SliverPadding(
-                        padding: const EdgeInsets.fromLTRB(20, 0, 20, 0),
-                        sliver: SliverList(
-                          delegate: SliverChildListDelegate([
-                            _buildChapterInfo(story),
-                            if (state.storySyncError != null &&
-                                widget.preloadedStory == null) ...[
-                              const SizedBox(height: 10),
-                              MaterialBanner(
-                                content: Text(state.storySyncError!),
-                                actions: [
-                                  TextButton(
-                                    onPressed: () => state.retryStorySync(story),
-                                    child: const Text('저장 재시도'),
-                                  ),
-                                ],
+                        padding: const EdgeInsets.fromLTRB(24, 20, 24, 16),
+                        sliver: SliverToBoxAdapter(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                story.initialPrompt.trim().isEmpty
+                                    ? '나의 동화'
+                                    : story.initialPrompt,
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 28,
+                                  fontWeight: FontWeight.bold,
+                                ),
                               ),
-                            ],
-                            if (story.effectiveStoryCast.isNotEmpty) ...[
-                              const SizedBox(height: 10),
-                              StoryCastWidget(
-                                members: story.effectiveStoryCast,
+                              const SizedBox(height: 8),
+                              const Text(
+                                '💡 궁금한 단어를 터치해 보세요!',
+                                style: TextStyle(
+                                  color: Colors.purpleAccent,
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.bold,
+                                ),
                               ),
-                            ],
-                            const SizedBox(height: 16),
-                            _buildTtsPanel(story),
-                            const SizedBox(height: 16),
-                            if (story.candidateVocab.isNotEmpty) ...[
-                              _buildDifficultWordGuide(story),
                               const SizedBox(height: 16),
+                              _buildChapterInfo(story),
+                              if (story.effectiveStoryCast.isNotEmpty) ...[
+                                const SizedBox(height: 10),
+                                StoryCastWidget(
+                                  members: story.effectiveStoryCast,
+                                ),
+                              ],
+                              const SizedBox(height: 16),
+                              _buildTtsPanel(story),
+                              if (story.candidateVocab.isNotEmpty) ...[
+                                const SizedBox(height: 16),
+                                _buildDifficultWordGuide(story),
+                              ],
                             ],
-                          ]),
+                          ),
                         ),
                       ),
                       SliverPadding(
@@ -445,10 +681,6 @@ class _StoryPageState extends State<StoryPage> {
                         padding: const EdgeInsets.fromLTRB(20, 0, 20, 100),
                         sliver: SliverList(
                           delegate: SliverChildListDelegate([
-                            if (story.hasReachedEnding) ...[
-                              const SizedBox(height: 20),
-                              _buildJourneyVideo(state, story),
-                            ],
                             if (state.isLoading) _buildLoadingCard(),
                             if (!state.isLoading &&
                                 widget.preloadedStory == null) ...[
@@ -457,6 +689,12 @@ class _StoryPageState extends State<StoryPage> {
                                 _buildChoices(context, story, state)
                               else
                                 _buildStoryCompleteCard(context, state),
+                            ],
+                            if (!state.isLoading &&
+                                widget.preloadedStory != null &&
+                                story.hasReachedEnding) ...[
+                              const SizedBox(height: 24),
+                              _buildStoryCompleteCard(context, state),
                             ],
                             if (story.vocab.isNotEmpty) ...[
                               const SizedBox(height: 24),
@@ -482,7 +720,7 @@ class _StoryPageState extends State<StoryPage> {
         decoration: const BoxDecoration(
           gradient: RadialGradient(
             center: Alignment(0, -0.5),
-            radius: 1.0,
+            radius: 1,
             colors: [Color(0xFF160B3C), Color(0xFF06041A)],
           ),
         ),
@@ -541,40 +779,39 @@ class _StoryPageState extends State<StoryPage> {
               ],
             ),
           ),
-          if (widget.preloadedStory == null)
-            GestureDetector(
-              onTap: () => Navigator.push(
-                context,
-                MaterialPageRoute(builder: (_) => const PsychPage()),
+          GestureDetector(
+            onTap: () => Navigator.push(
+              context,
+              MaterialPageRoute(builder: (_) => PsychPage(story: story)),
+            ),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+              decoration: BoxDecoration(
+                color: AppColors.pink.withValues(alpha: 0.2),
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(
+                  color: AppColors.pink.withValues(alpha: 0.4),
+                ),
               ),
-              child: Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: 6,
-                ),
-                decoration: BoxDecoration(
-                  color: AppColors.pink.withValues(alpha: 0.2),
-                  borderRadius: BorderRadius.circular(10),
-                  border: Border.all(
-                    color: AppColors.pink.withValues(alpha: 0.4),
-                  ),
-                ),
-                child: const Text(
-                  '🧠 분석',
-                  style: TextStyle(
-                    color: AppColors.pink,
-                    fontSize: 11,
-                    fontWeight: FontWeight.w600,
-                  ),
+              child: const Text(
+                '🧠 분석',
+                style: TextStyle(
+                  color: AppColors.pink,
+                  fontSize: 11,
+                  fontWeight: FontWeight.w600,
                 ),
               ),
             ),
+          ),
           IconButton(
             tooltip: '등장인물과 대화',
             onPressed: () => Navigator.push(
               context,
               MaterialPageRoute(
-                builder: (_) => CharacterChatPage(story: story),
+                builder: (_) => CharacterChatPage(
+                  story: story,
+                  speakerWav: _recordedVoiceWav,
+                ),
               ),
             ),
             icon: const Icon(Icons.forum_outlined),
@@ -624,6 +861,12 @@ class _StoryPageState extends State<StoryPage> {
             AppColors.teal.withValues(alpha: 0.15),
             AppColors.teal,
           ),
+          if (story.chapters.last.storyEmotion != null)
+            _buildMetaBadge(
+              '현재 감정 ${story.chapters.last.storyEmotion!.primaryEmotionDisplay}',
+              AppColors.pink.withValues(alpha: 0.15),
+              AppColors.pink2,
+            ),
         ],
       ),
     );
@@ -717,13 +960,34 @@ class _StoryPageState extends State<StoryPage> {
             ],
           ),
           const SizedBox(height: 8),
-          Text(
-            _ttsInitializing ? '낭독 엔진을 준비하고 있어요…' : _ttsStatus,
-            style: TextStyle(
-              color: statusColor,
-              fontSize: 12,
-              fontWeight: FontWeight.w500,
+          if (!_ttsSpeaking)
+            Text(
+              _ttsInitializing ? '낭독 엔진을 준비하고 있어요…' : _ttsStatus,
+              style: TextStyle(
+                color: statusColor,
+                fontSize: 12,
+                fontWeight: FontWeight.w500,
+              ),
             ),
+          const SizedBox(height: 10),
+          DropdownButtonFormField<String>(
+            initialValue: _selectedVoiceId,
+            dropdownColor: AppColors.card,
+            decoration: const InputDecoration(labelText: '목소리 선택'),
+            items: [
+              const DropdownMenuItem(value: 'default', child: Text('기본 목소리')),
+              ..._voiceSamples.map(
+                (sample) => DropdownMenuItem(
+                  value: sample['id'],
+                  child: Text(sample['name'] ?? '녹음'),
+                ),
+              ),
+            ],
+            onChanged: _voiceSaving || _isRecordingVoice
+                ? null
+                : (value) {
+                    if (value != null) unawaited(_selectVoiceSample(value));
+                  },
           ),
           if (_recordedVoiceWav == null || _isRecordingVoice) ...[
             const SizedBox(height: 12),
@@ -827,14 +1091,21 @@ class _StoryPageState extends State<StoryPage> {
               const SizedBox(width: 10),
               Expanded(
                 child: OutlinedButton.icon(
-                  onPressed: _ttsInitializing ? null : _toggleVoiceRecording,
+                  onPressed:
+                      _ttsInitializing || _voiceRecordStarting || _voiceSaving
+                      ? null
+                      : _toggleVoiceRecording,
                   icon: Icon(
                     _isRecordingVoice
                         ? Icons.stop_circle_outlined
                         : Icons.mic_none_rounded,
                     size: 18,
                   ),
-                  label: Text(_isRecordingVoice ? '녹음 완료' : '내 목소리'),
+                  label: Text(
+                    _voiceRecordStarting
+                        ? '마이크 준비 중'
+                        : (_isRecordingVoice ? '녹음 완료' : '내 목소리'),
+                  ),
                   style: OutlinedButton.styleFrom(
                     foregroundColor: AppColors.pink2,
                     side: BorderSide(
@@ -848,6 +1119,24 @@ class _StoryPageState extends State<StoryPage> {
               ),
             ],
           ),
+          if (_selectedVoiceId != 'default' && !_isRecordingVoice)
+            Align(
+              alignment: Alignment.centerRight,
+              child: Wrap(
+                children: [
+                  TextButton.icon(
+                    onPressed: _voiceSaving ? null : _renameVoiceSample,
+                    icon: const Icon(Icons.edit_outlined, size: 18),
+                    label: const Text('이름 변경'),
+                  ),
+                  TextButton.icon(
+                    onPressed: _voiceSaving ? null : _deleteVoiceSample,
+                    icon: const Icon(Icons.delete_outline, size: 18),
+                    label: const Text('저장한 목소리 삭제'),
+                  ),
+                ],
+              ),
+            ),
           const SizedBox(height: 10),
           SizedBox(
             width: double.infinity,
@@ -905,7 +1194,7 @@ class _StoryPageState extends State<StoryPage> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 const Text(
-                  '밑줄 친 단어를 눌러 저장해요',
+                  '궁금한 단어를 눌러 뜻을 알아봐요',
                   style: TextStyle(
                     color: Colors.white,
                     fontSize: 13,
@@ -929,7 +1218,6 @@ class _StoryPageState extends State<StoryPage> {
     );
   }
 
-
   Widget _buildInteractiveStoryText({
     required BuildContext context,
     required AppState state,
@@ -942,36 +1230,37 @@ class _StoryPageState extends State<StoryPage> {
       height: 1.8,
       letterSpacing: 0.2,
     );
-    final matches = _findVocabMatches(text, story.candidateVocab);
-    if (matches.isEmpty) {
-      return Text(text, style: baseStyle);
-    }
-
     final spans = <InlineSpan>[];
     var cursor = 0;
-    for (final match in matches) {
+    final candidates = _findVocabMatches(text, story.candidateVocab);
+    for (final match in RegExp(r'[가-힣]+').allMatches(text)) {
       if (match.start > cursor) {
         spans.add(TextSpan(text: text.substring(cursor, match.start)));
       }
-      final saved = _isVocabSaved(story, match.word);
+      final word = match.group(0)!;
+      _VocabTextMatch? candidate;
+      for (final item in candidates) {
+        if (item.start < match.end && item.end > match.start) {
+          candidate = item;
+          break;
+        }
+      }
+      final suggested = candidate?.word;
       spans.add(
         WidgetSpan(
           alignment: PlaceholderAlignment.baseline,
           baseline: TextBaseline.alphabetic,
           child: GestureDetector(
-            onTap: () => _showVocabSaveSheet(context, state, story, match.word),
-            child: Text(
-              text.substring(match.start, match.end),
-              style: TextStyle(
-                color: Colors.white,
-                fontSize: 15,
-                height: 1.8,
-                fontWeight: FontWeight.w600,
-                decoration: TextDecoration.underline,
-                decorationColor: saved ? AppColors.teal : AppColors.p300,
-                decorationThickness: 1.3,
-              ),
+            onTap: () => _showContextWordSheet(
+              context,
+              state,
+              story,
+              word,
+              text,
+              match.start,
+              suggested,
             ),
+            child: Text(word, style: baseStyle),
           ),
         ),
       );
@@ -984,6 +1273,160 @@ class _StoryPageState extends State<StoryPage> {
     return RichText(
       text: TextSpan(style: baseStyle, children: spans),
     );
+  }
+
+  Future<void> _showContextWordSheet(
+    BuildContext context,
+    AppState state,
+    StorySession story,
+    String word,
+    String text,
+    int offset,
+    VocabWord? suggested,
+  ) async {
+    final isMinhoReplay = MinhoStoryReplay.isReplay(story);
+    final lookupWord = isMinhoReplay
+        ? MinhoDemoWords.normalize(word)
+        : KoreanWordNormalizer.lookupWord(suggested?.hard ?? word);
+    final sentence = _sentenceAroundOffset(text, offset);
+    final localMeaning = isMinhoReplay ? MinhoDemoWords.meaning(word) : null;
+    final lookup = localMeaning != null
+        ? Future<String>.value(localMeaning)
+        : ApiService.explainWord(
+            word: lookupWord,
+            sentence: sentence,
+            age: story.age,
+          );
+    await showModalBottomSheet<void>(
+      context: context,
+      builder: (sheetContext) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: FutureBuilder<String>(
+            future: lookup,
+            builder: (builderContext, snapshot) {
+              final meaning = snapshot.data;
+              final alreadySaved = story.vocab.any(
+                (item) => item.hard == lookupWord,
+              );
+              final effectiveSuggested = isMinhoReplay ? null : suggested;
+              final canSave =
+                  effectiveSuggested != null ||
+                  (meaning != null && meaning.isNotEmpty);
+              return Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    lookupWord,
+                    style: const TextStyle(
+                      fontSize: 22,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  if (effectiveSuggested != null) ...[
+                    Text(
+                      '쉬운 뜻: ${effectiveSuggested.easy}',
+                      style: const TextStyle(
+                        color: AppColors.teal,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Text(
+                      effectiveSuggested.definition,
+                      style: const TextStyle(
+                        color: Colors.white70,
+                        height: 1.5,
+                      ),
+                    ),
+                    const SizedBox(height: 16),
+                  ],
+                  if (snapshot.connectionState != ConnectionState.done)
+                    const Row(
+                      children: [
+                        CircularProgressIndicator(),
+                        SizedBox(width: 16),
+                        Expanded(child: Text('이야기에 맞는 뜻을 생각하고 있어요.')),
+                      ],
+                    )
+                  else if (snapshot.hasError)
+                    const Text(
+                      'AI 문맥 설명을 불러오지 못했어요. 잠시 후 다시 눌러 주세요.',
+                      style: TextStyle(color: Colors.white60),
+                    )
+                  else if (meaning != null && meaning.isNotEmpty)
+                    Text('이야기 속 뜻: $meaning')
+                  else if (isMinhoReplay && localMeaning == null)
+                    const Text('이 단어의 뜻은 아직 준비되지 않았어요.'),
+                  if (canSave || alreadySaved) ...[
+                    const SizedBox(height: 20),
+                    SizedBox(
+                      width: double.infinity,
+                      child: ElevatedButton.icon(
+                        onPressed: () async {
+                          if (alreadySaved) {
+                            Navigator.pop(sheetContext);
+                            return;
+                          }
+                          final item =
+                              effectiveSuggested?.copyWith(
+                                definition:
+                                    meaning ?? effectiveSuggested.definition,
+                              ) ??
+                              VocabWord(
+                                hard: lookupWord,
+                                easy: meaning!,
+                                definition: meaning,
+                              );
+                          final ok = await state.saveVocabularyFromStory(
+                            story,
+                            item,
+                          );
+                          if (!sheetContext.mounted) return;
+                          Navigator.pop(sheetContext);
+                          if (context.mounted) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              SnackBar(
+                                content: Text(
+                                  ok ? '단어장에 저장했어요.' : '단어 저장에 실패했어요.',
+                                ),
+                              ),
+                            );
+                          }
+                        },
+                        icon: const Icon(Icons.bookmark_add_outlined),
+                        label: Text(alreadySaved ? '단어장에 저장됨' : '단어장에 저장'),
+                      ),
+                    ),
+                  ],
+                ],
+              );
+            },
+          ),
+        ),
+      ),
+    );
+  }
+
+  String _sentenceAroundOffset(String text, int offset) {
+    const boundaries = '.!?。！？\n';
+    var start = 0;
+    for (var i = offset - 1; i >= 0; i--) {
+      if (boundaries.contains(text[i])) {
+        start = i + 1;
+        break;
+      }
+    }
+    var end = text.length;
+    for (var i = offset.clamp(0, text.length); i < text.length; i++) {
+      if (boundaries.contains(text[i])) {
+        end = i + 1;
+        break;
+      }
+    }
+    return text.substring(start, end).trim();
   }
 
   List<_VocabTextMatch> _findVocabMatches(String text, List<VocabWord> vocab) {
@@ -1016,138 +1459,6 @@ class _StoryPageState extends State<StoryPage> {
     return filtered;
   }
 
-  bool _isVocabSaved(StorySession story, VocabWord word) {
-    return story.vocab.any(
-      (saved) =>
-          saved.hard == word.hard &&
-          saved.easy == word.easy &&
-          saved.definition == word.definition,
-    );
-  }
-
-  Future<void> _showVocabSaveSheet(
-    BuildContext context,
-    AppState state,
-    StorySession story,
-    VocabWord word,
-  ) async {
-    final alreadySaved = _isVocabSaved(story, word);
-    await showModalBottomSheet<void>(
-      context: context,
-      backgroundColor: AppColors.card,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
-      ),
-      builder: (sheetContext) {
-        return SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(22, 20, 22, 24),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    Container(
-                      width: 44,
-                      height: 44,
-                      decoration: BoxDecoration(
-                        color: AppColors.teal.withValues(alpha: 0.15),
-                        borderRadius: BorderRadius.circular(16),
-                      ),
-                      child: const Icon(
-                        Icons.auto_stories_rounded,
-                        color: AppColors.teal,
-                      ),
-                    ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            word.hard,
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 20,
-                              fontWeight: FontWeight.w900,
-                            ),
-                          ),
-                          const SizedBox(height: 3),
-                          Text(
-                            '쉬운 뜻: ${word.easy}',
-                            style: const TextStyle(
-                              color: AppColors.teal,
-                              fontSize: 12,
-                              fontWeight: FontWeight.w700,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 16),
-                Text(
-                  word.definition,
-                  style: const TextStyle(
-                    color: AppColors.gray,
-                    fontSize: 13,
-                    height: 1.55,
-                  ),
-                ),
-                const SizedBox(height: 20),
-                SizedBox(
-                  width: double.infinity,
-                  child: ElevatedButton.icon(
-                    onPressed: () async {
-                      if (alreadySaved) {
-                        Navigator.pop(sheetContext);
-                        return;
-                      }
-
-                      final ok = await state.saveVocabularyFromStory(
-                        story,
-                        word,
-                      );
-                      if (!sheetContext.mounted) return;
-                      Navigator.pop(sheetContext);
-                      if (!context.mounted) return;
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        SnackBar(
-                          content: Text(
-                            ok ? '"${word.hard}" 단어를 저장했어요.' : '단어 저장에 실패했어요.',
-                          ),
-                        ),
-                      );
-                    },
-                    icon: Icon(
-                      alreadySaved
-                          ? Icons.check_circle_rounded
-                          : Icons.bookmark_add_rounded,
-                    ),
-                    label: Text(alreadySaved ? '단어장에 저장됨' : '단어장에 저장'),
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: alreadySaved
-                          ? AppColors.teal
-                          : AppColors.p600,
-                      foregroundColor: Colors.white,
-                      elevation: 2,
-                      padding: const EdgeInsets.symmetric(vertical: 14),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(14),
-                      ),
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        );
-      },
-    );
-  }
-
   Widget _buildChapterCard(
     BuildContext context,
     AppState state,
@@ -1156,11 +1467,15 @@ class _StoryPageState extends State<StoryPage> {
     int totalChapters,
   ) {
     final isLatestChapter = identical(chapter, story.chapters.last);
-    final remoteVideoUrl = _isRemoteMediaUrl(chapter.videoUrl)
+    final replay = MinhoStoryReplay.isReplay(story);
+    final hasBundledImage = _isMinhoAsset(chapter.imageUrl);
+    final remoteVideoUrl =
+        (_isRemoteMediaUrl(chapter.videoUrl) || _isMinhoAsset(chapter.videoUrl))
         ? chapter.videoUrl!.trim()
         : null;
     final characterKey = story.selectedHeroCharacterKey;
-    final selectedVideo = remoteVideoUrl != null || chapter.choiceMade == null
+    final selectedVideo =
+        replay || remoteVideoUrl != null || chapter.choiceMade == null
         ? null
         : StoryVideoCatalog.forChapter(
             text: chapter.text,
@@ -1170,130 +1485,330 @@ class _StoryPageState extends State<StoryPage> {
             characterKey: characterKey,
           );
     final supportsLocalMotion =
+        !replay &&
         characterKey != null &&
         StoryCharacterAnimation.supports(
           characterKey: characterKey,
           storyText: chapter.text,
         );
-    final hasIllustration =
-        chapter.imageBytes != null ||
-        _isRemoteMediaUrl(chapter.imageUrl) ||
-        (chapter.imageUrl?.startsWith('mock://image/') == true);
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        if (chapter.choiceMade != null) ...[
-          const SizedBox(height: 16),
+    final isEnding = story.hasReachedEnding && isLatestChapter;
+    return Container(
+      width: double.infinity,
+      margin: const EdgeInsets.only(bottom: 18),
+      padding: const EdgeInsets.all(22),
+      decoration: BoxDecoration(
+        color: AppColors.pageSurface,
+        borderRadius: BorderRadius.circular(24),
+        border: Border.all(
+          color: isEnding
+              ? Colors.amberAccent.withValues(alpha: 0.7)
+              : AppColors.border,
+          width: isEnding ? 1.5 : 1,
+        ),
+        boxShadow: [
+          BoxShadow(
+            color: AppColors.p700.withValues(alpha: 0.12),
+            blurRadius: 18,
+            offset: const Offset(0, 8),
+          ),
+        ],
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
           Container(
-            width: double.infinity,
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
             decoration: BoxDecoration(
-              color: AppColors.pink.withValues(alpha: 0.1),
-              borderRadius: BorderRadius.circular(10),
-              border: Border.all(color: AppColors.pink.withValues(alpha: 0.3)),
+              color: isEnding
+                  ? Colors.amberAccent.withValues(alpha: 0.16)
+                  : AppColors.p600.withValues(alpha: 0.18),
+              borderRadius: BorderRadius.circular(14),
             ),
-            child: Row(
+            child: Text(
+              isEnding
+                  ? '🌙 마지막 장면'
+                  : '📖 장면 ${chapter.chapter} / $totalChapters',
+              style: TextStyle(
+                color: isEnding ? Colors.amberAccent : AppColors.p300,
+                fontSize: 13,
+                fontWeight: FontWeight.w800,
+              ),
+            ),
+          ),
+          const SizedBox(height: 14),
+          if (remoteVideoUrl != null &&
+              _playingChapterVideos.contains(chapter.chapter)) ...[
+            _buildInlineStoryVideo(chapter.chapter, remoteVideoUrl),
+          ] else if (chapter.imageBytes != null) ...[
+            _buildStoryImage(chapter.imageBytes!),
+          ] else if (hasBundledImage) ...[
+            Center(
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(16),
+                child: Image.asset(
+                  Uri.parse(chapter.imageUrl!).path.substring(1),
+                  width: 280,
+                ),
+              ),
+            ),
+          ] else if (_isRemoteMediaUrl(chapter.imageUrl)) ...[
+            _buildNetworkStoryImage(chapter.imageUrl!),
+          ] else if (chapter.imageUrl?.startsWith('mock://image/') == true) ...[
+            _buildTemporaryStoryImage(chapter),
+          ],
+          if ((remoteVideoUrl != null &&
+                  _playingChapterVideos.contains(chapter.chapter)) ||
+              chapter.imageBytes != null ||
+              hasBundledImage ||
+              _isRemoteMediaUrl(chapter.imageUrl) ||
+              chapter.imageUrl?.startsWith('mock://image/') == true) ...[
+            const SizedBox(height: 16),
+          ],
+          _buildInteractiveStoryText(
+            context: context,
+            state: state,
+            story: story,
+            text: chapter.text,
+          ),
+          if (chapter.mediaStatus == 'partial' ||
+              chapter.mediaStatus == 'failed') ...[
+            const SizedBox(height: 14),
+            _buildMediaRetryBanner(state, story, chapter),
+          ],
+          if (remoteVideoUrl != null) ...[
+            const SizedBox(height: 16),
+            Wrap(
+              spacing: 10,
+              runSpacing: 8,
               children: [
-                const Text('👉', style: TextStyle(fontSize: 14)),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    chapter.choiceMade!,
-                    style: const TextStyle(
-                      color: AppColors.pink2,
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
+                OutlinedButton.icon(
+                  onPressed: () => setState(() {
+                    if (!_playingChapterVideos.remove(chapter.chapter)) {
+                      _playingChapterVideos.add(chapter.chapter);
+                    }
+                  }),
+                  icon: Icon(
+                    _playingChapterVideos.contains(chapter.chapter)
+                        ? Icons.image_outlined
+                        : Icons.play_circle_outline,
+                  ),
+                  label: Text(
+                    _playingChapterVideos.contains(chapter.chapter)
+                        ? '삽화 보기'
+                        : '영상 보기',
+                  ),
+                ),
+                if (story.dbStoryId != null || (replay && chapter.chapter == 1))
+                  OutlinedButton.icon(
+                    onPressed:
+                        story.mediaGenerationChapterNumbers.contains(
+                              chapter.chapter,
+                            ) ||
+                            chapter.mediaStatus == 'running' ||
+                            chapter.mediaStatus == 'pending'
+                        ? null
+                        : () {
+                            if (replay) {
+                              setState(
+                                () => _playingChapterVideos.remove(
+                                  chapter.chapter,
+                                ),
+                              );
+                            }
+                            unawaited(
+                              state.generateVideoForChapter(story, chapter),
+                            );
+                          },
+                    icon: const Icon(Icons.refresh_rounded),
+                    label: Text(
+                      story.mediaGenerationChapterNumbers.contains(
+                                chapter.chapter,
+                              ) ||
+                              chapter.mediaStatus == 'running' ||
+                              chapter.mediaStatus == 'pending'
+                          ? '영상을 다시 만들고 있어요'
+                          : '영상 다시 만들기',
+                    ),
+                  ),
+              ],
+            ),
+          ] else if (chapter.videoUrl?.startsWith('mock://video/') == true) ...[
+            const SizedBox(height: 16),
+            _buildTemporaryVideoCard(chapter),
+          ] else if (chapter.mediaStatus == 'running' &&
+              (chapter.imageBytes != null ||
+                  hasBundledImage ||
+                  _isRemoteMediaUrl(chapter.imageUrl))) ...[
+            const SizedBox(height: 16),
+            const Row(
+              children: [
+                SizedBox(
+                  width: 16,
+                  height: 16,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                ),
+                SizedBox(width: 10),
+                Text('장면 영상을 만들고 있어요', style: TextStyle(color: Colors.white70)),
+              ],
+            ),
+          ] else if (((replay && chapter.chapter == 1 && hasBundledImage) ||
+                  ((chapter.imageBytes != null ||
+                          _isRemoteMediaUrl(chapter.imageUrl)) &&
+                      story.dbStoryId != null)) &&
+              chapter.mediaStatus != 'running' &&
+              chapter.mediaStatus != 'pending') ...[
+            const SizedBox(height: 16),
+            OutlinedButton.icon(
+              onPressed: () => state.generateVideoForChapter(story, chapter),
+              icon: const Icon(Icons.movie_creation_outlined),
+              label: const Text('이 장면 영상으로 만들기'),
+            ),
+          ],
+          if (isLatestChapter && !story.hasReachedEnding && !replay) ...[
+            const SizedBox(height: 16),
+            _buildStoryVideoGuide(story),
+          ],
+          if (selectedVideo != null || supportsLocalMotion) ...[
+            const SizedBox(height: 12),
+            Align(
+              alignment: Alignment.centerRight,
+              child: OutlinedButton.icon(
+                onPressed: () => showDialog<void>(
+                  context: context,
+                  builder: (_) => Dialog(
+                    backgroundColor: AppColors.card2,
+                    insetPadding: const EdgeInsets.all(20),
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 720),
+                      child: selectedVideo != null
+                          ? StoryVideoPlayer(
+                              clip: selectedVideo,
+                              autoplay: true,
+                            )
+                          : StoryCharacterAnimation(
+                              characterKey: characterKey!,
+                              storyText: chapter.text,
+                              genre: story.genre,
+                            ),
                     ),
                   ),
                 ),
-              ],
+                icon: const Icon(Icons.play_circle_outline_rounded, size: 18),
+                label: const Text('캐릭터 움직임 보기'),
+              ),
             ),
-          ),
-          const SizedBox(height: 12),
-        ] else
-          const SizedBox(height: 12),
-        if (chapter.imageBytes != null) ...[
-          _buildStoryImage(chapter.imageBytes!),
-          const SizedBox(height: 12),
-        ] else if (_isRemoteMediaUrl(chapter.imageUrl)) ...[
-          _buildNetworkStoryImage(chapter.imageUrl!),
-          const SizedBox(height: 12),
-        ] else if (chapter.imageUrl?.startsWith('mock://image/') == true) ...[
-          _buildTemporaryStoryImage(chapter),
-          const SizedBox(height: 12),
-        ],
-        if (remoteVideoUrl != null && isLatestChapter) ...[
-          StoryVideoPlayer.network(
-            videoUrl: remoteVideoUrl,
-            httpHeaders: DbService.mediaHeaders,
-            autoplay: true,
-          ),
-          const SizedBox(height: 12),
-        ] else if (remoteVideoUrl != null) ...[
-          _buildArchivedVideoButton(context, videoUrl: remoteVideoUrl),
-          const SizedBox(height: 12),
-        ] else if (chapter.videoUrl?.startsWith('mock://video/') == true) ...[
-          _buildTemporaryVideoCard(chapter),
-          const SizedBox(height: 12),
-        ] else if (hasIllustration) ...[
-          _buildVideoGenerationPanel(state, story, chapter),
-          const SizedBox(height: 12),
-        ],
-        if (remoteVideoUrl == null &&
-            (selectedVideo != null || supportsLocalMotion)) ...[
-          Align(
-            alignment: Alignment.centerRight,
-            child: OutlinedButton.icon(
-              onPressed: () => showDialog<void>(
-                context: context,
-                builder: (_) => Dialog(
-                  backgroundColor: AppColors.card2,
-                  insetPadding: const EdgeInsets.all(20),
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 720),
-                    // Decode sprites and open players only when requested.
-                    child: selectedVideo != null
-                        ? StoryVideoPlayer(clip: selectedVideo, autoplay: true)
-                        : StoryCharacterAnimation(
-                            characterKey: characterKey!,
-                            storyText: chapter.text,
-                            genre: story.genre,
-                          ),
-                  ),
+          ],
+          if (chapter.choiceMade != null) ...[
+            const SizedBox(height: 18),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  colors: [
+                    AppColors.p500.withValues(alpha: 0.16),
+                    AppColors.pink.withValues(alpha: 0.12),
+                  ],
+                ),
+                borderRadius: BorderRadius.circular(16),
+                border: Border.all(
+                  color: AppColors.p400.withValues(alpha: 0.25),
                 ),
               ),
-              icon: const Icon(Icons.play_circle_outline_rounded, size: 18),
-              label: const Text('캐릭터 움직임 보기'),
+              child: Row(
+                children: [
+                  const Text('✨', style: TextStyle(fontSize: 16)),
+                  const SizedBox(width: 9),
+                  Expanded(
+                    child: Text(
+                      '내가 고른 길 · ${chapter.choiceMade}',
+                      style: const TextStyle(
+                        color: AppColors.p300,
+                        fontSize: 13,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
             ),
-          ),
-          const SizedBox(height: 12),
+          ],
         ],
-        if (chapter.mediaStatus == 'partial' ||
-            chapter.mediaStatus == 'failed') ...[
-          _buildMediaRetryBanner(state, story, chapter),
-          const SizedBox(height: 12),
-        ],
-        Container(
-          width: double.infinity,
-          padding: const EdgeInsets.all(18),
+      ),
+    );
+  }
+
+  Widget _buildInlineStoryVideo(int chapter, String videoUrl) {
+    return Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 280),
+        child: Container(
           decoration: BoxDecoration(
             color: AppColors.card,
             borderRadius: BorderRadius.circular(16),
             border: Border.all(color: AppColors.border),
+            boxShadow: [
+              BoxShadow(
+                color: AppColors.p700.withValues(alpha: 0.3),
+                blurRadius: 12,
+                offset: const Offset(0, 4),
+              ),
+            ],
           ),
           child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              _buildInteractiveStoryText(
-                context: context,
-                state: state,
-                story: story,
-                text: chapter.text,
+              ClipRRect(
+                borderRadius: const BorderRadius.vertical(
+                  top: Radius.circular(16),
+                ),
+                child: _isMinhoAsset(videoUrl)
+                    ? StoryVideoPlayer(
+                        key: ValueKey('chapter-video-$chapter-$videoUrl'),
+                        clip: StoryVideoClip(
+                          id: videoUrl,
+                          assetPath: Uri.parse(videoUrl).path.substring(1),
+                          title: '첫 장면 영상',
+                          description: '',
+                          keywords: const [],
+                          characterKey: 'male_01',
+                        ),
+                        autoplay: true,
+                        inline: true,
+                      )
+                    : StoryVideoPlayer.network(
+                        key: ValueKey('chapter-video-$chapter-$videoUrl'),
+                        videoUrl: videoUrl,
+                        httpHeaders: DbService.mediaHeaders,
+                        autoplay: true,
+                        inline: true,
+                      ),
+              ),
+              const Padding(
+                padding: EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                child: Row(
+                  children: [
+                    Icon(
+                      Icons.play_circle_outline,
+                      color: AppColors.teal,
+                      size: 12,
+                    ),
+                    SizedBox(width: 6),
+                    Text(
+                      '장면 영상',
+                      style: TextStyle(
+                        color: AppColors.teal,
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
+                ),
               ),
             ],
           ),
         ),
-      ],
+      ),
     );
   }
 
@@ -1372,6 +1887,10 @@ class _StoryPageState extends State<StoryPage> {
     if (trimmed == null || trimmed.isEmpty) return false;
     return trimmed.startsWith('http://') || trimmed.startsWith('https://');
   }
+
+  bool _isMinhoAsset(String? value) =>
+      value?.startsWith('asset:///${MinhoStoryReplay.assetDirectory}/') ??
+      false;
 
   Widget _buildNetworkStoryImage(String imageUrl) {
     return Center(
@@ -1642,70 +2161,14 @@ class _StoryPageState extends State<StoryPage> {
     );
   }
 
-  Widget _buildArchivedVideoButton(
-    BuildContext context, {
-    required String videoUrl,
-  }) {
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-      decoration: BoxDecoration(
-        color: AppColors.card2,
-        borderRadius: BorderRadius.circular(8),
-        border: Border.all(color: AppColors.p400.withValues(alpha: 0.35)),
-      ),
-      child: Row(
-        children: [
-          const Icon(
-            Icons.movie_creation_outlined,
-            color: AppColors.p300,
-            size: 22,
-          ),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Text(
-              '이전 장면 영상',
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
-                color: Colors.white,
-                fontSize: 12,
-                fontWeight: FontWeight.w700,
-              ),
-            ),
-          ),
-          IconButton(
-            tooltip: '영상 보기',
-            onPressed: () {
-              showDialog<void>(
-                context: context,
-                builder: (dialogContext) => Dialog(
-                  backgroundColor: AppColors.card2,
-                  insetPadding: const EdgeInsets.all(20),
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 720),
-                    child: StoryVideoPlayer.network(
-                      videoUrl: videoUrl,
-                      httpHeaders: DbService.mediaHeaders,
-                      autoplay: true,
-                    ),
-                  ),
-                ),
-              );
-            },
-            icon: const Icon(Icons.play_arrow_rounded),
-            color: AppColors.p300,
-          ),
-        ],
-      ),
-    );
-  }
-
   Widget _buildMediaRetryBanner(
     AppState state,
     StorySession story,
     StoryChapter chapter,
   ) {
+    final retryVideo =
+        chapter.mediaStatus == 'partial' ||
+        (chapter.videoUrl?.trim().isNotEmpty ?? false);
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.fromLTRB(14, 10, 8, 10),
@@ -1731,11 +2194,10 @@ class _StoryPageState extends State<StoryPage> {
             ),
           ),
           IconButton(
-            tooltip: chapter.mediaRetryVideo || chapter.mediaStatus == 'partial'
-                ? '영상 다시 생성' : '삽화 다시 생성',
+            tooltip: retryVideo ? '영상 다시 생성' : '삽화 다시 생성',
             onPressed: chapter.mediaStatus == 'running'
                 ? null
-                : () => chapter.mediaRetryVideo || chapter.mediaStatus == 'partial'
+                : () => retryVideo
                       ? state.generateVideoForChapter(story, chapter)
                       : state.retryMediaForChapter(story, chapter),
             icon: const Icon(Icons.refresh_rounded),
@@ -1746,14 +2208,15 @@ class _StoryPageState extends State<StoryPage> {
     );
   }
 
-  Widget _buildVideoGenerationPanel(
-    AppState state,
-    StorySession story,
-    StoryChapter chapter,
-  ) {
-    final isGenerating =
-        chapter.mediaStatus == 'running' ||
-        story.mediaGenerationChapterNumbers.contains(chapter.chapter);
+  Widget _buildStoryVideoGuide(StorySession story) {
+    final imageCount = story.chapters
+        .where(
+          (chapter) =>
+              chapter.imageBytes != null ||
+              _isRemoteMediaUrl(chapter.imageUrl) ||
+              chapter.imageUrl?.startsWith('mock://image/') == true,
+        )
+        .length;
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.all(14),
@@ -1771,10 +2234,8 @@ class _StoryPageState extends State<StoryPage> {
               color: AppColors.p500.withValues(alpha: 0.2),
               borderRadius: BorderRadius.circular(12),
             ),
-            child: Icon(
-              isGenerating
-                  ? Icons.hourglass_top_rounded
-                  : Icons.movie_creation_outlined,
+            child: const Icon(
+              Icons.movie_creation_outlined,
               color: AppColors.p300,
             ),
           ),
@@ -1783,18 +2244,19 @@ class _StoryPageState extends State<StoryPage> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(
-                  isGenerating ? '영상으로 만드는 중' : '이 장면을 영상으로 만들까요?',
-                  style: const TextStyle(
+                const Text(
+                  '전체 동화 영상',
+                  style: TextStyle(
                     color: Colors.white,
                     fontSize: 13,
                     fontWeight: FontWeight.w800,
                   ),
                 ),
                 const SizedBox(height: 3),
-                const Text(
-                  '삽화는 바로 준비되고, 영상은 시간이 더 걸릴 수 있어요.',
-                  style: TextStyle(
+                Text(
+                  '현재 ${story.chapters.length}장면 · 삽화 $imageCount장\n'
+                  '이야기를 완성하면 모든 장면의 삽화를 순서대로 이어 붙여요.',
+                  style: const TextStyle(
                     color: AppColors.gray,
                     fontSize: 11,
                     height: 1.35,
@@ -1803,24 +2265,10 @@ class _StoryPageState extends State<StoryPage> {
               ],
             ),
           ),
-          const SizedBox(width: 8),
-          FilledButton.icon(
-            onPressed: isGenerating
-                ? null
-                : () => state.generateVideoForChapter(story, chapter),
-            icon: const Icon(Icons.play_arrow_rounded, size: 18),
-            label: const Text('영상 만들기'),
-            style: FilledButton.styleFrom(
-              backgroundColor: AppColors.p600,
-              foregroundColor: Colors.white,
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-            ),
-          ),
         ],
       ),
     );
   }
-
 
   Widget _buildLoadingCard() {
     return Column(
@@ -1861,6 +2309,12 @@ class _StoryPageState extends State<StoryPage> {
     AppState state,
   ) {
     if (story.choices.isEmpty) return const SizedBox();
+    final options = story.choices.map((choice) {
+      for (final option in story.choiceOptions) {
+        if (option.text == choice) return option;
+      }
+      return ChoiceOption(text: choice);
+    }).toList();
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -1874,13 +2328,14 @@ class _StoryPageState extends State<StoryPage> {
           ),
         ),
         const SizedBox(height: 12),
-        ...story.choiceOptions.asMap().entries.map((entry) {
+        ...options.asMap().entries.map((entry) {
           final i = entry.key;
           final option = entry.value;
           final choice = option.text;
           final colors = [AppColors.p600, AppColors.pink, AppColors.teal];
           final emojis = ['🌟', '💫', '✨'];
           final accent = colors[i % colors.length];
+          final preview = option.emotion?.topEmotions.take(3).toList() ?? [];
 
           return Padding(
             padding: const EdgeInsets.only(bottom: 10),
@@ -1888,8 +2343,15 @@ class _StoryPageState extends State<StoryPage> {
               onTap: state.isLoading
                   ? null
                   : () async {
-                      await state.continueStory(choice);
-                      _scrollToBottom();
+                      final advanced = await state.continueStory(choice);
+                      if (!context.mounted) return;
+                      if (advanced) {
+                        _scrollToBottom();
+                      } else if (state.errorMessage != null) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(content: Text(state.errorMessage!)),
+                        );
+                      }
                     },
               child: Opacity(
                 opacity: state.isLoading ? 0.6 : 1,
@@ -1928,6 +2390,33 @@ class _StoryPageState extends State<StoryPage> {
                           ),
                         ],
                       ),
+                      if (preview.isNotEmpty) ...[
+                        const SizedBox(height: 12),
+                        Wrap(
+                          spacing: 6,
+                          runSpacing: 6,
+                          children: preview.map((emotion) {
+                            return Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                                vertical: 4,
+                              ),
+                              decoration: BoxDecoration(
+                                color: Colors.white.withValues(alpha: 0.06),
+                                borderRadius: BorderRadius.circular(999),
+                              ),
+                              child: Text(
+                                '${emotion.labelDisplay} ${(emotion.score * 100).toStringAsFixed(0)}%',
+                                style: TextStyle(
+                                  color: accent,
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                            );
+                          }).toList(),
+                        ),
+                      ],
                     ],
                   ),
                 ),
@@ -1948,7 +2437,7 @@ class _StoryPageState extends State<StoryPage> {
               padding: const EdgeInsets.symmetric(vertical: 14),
             ),
             child: const Text(
-              '🎉 여기서 이야기 끝내기',
+              '이야기 저장하고 나가기',
               style: TextStyle(color: AppColors.gray, fontSize: 13),
             ),
           ),
@@ -2042,60 +2531,168 @@ class _StoryPageState extends State<StoryPage> {
     );
   }
 
-  void _finishStory(BuildContext context, AppState state) {
-    state.finishCurrentStory(markCompleted: true);
-    Navigator.pop(context);
+  Future<void> _finishStory(BuildContext context, AppState state) async {
+    final saved = await state.finishCurrentStory();
+    if (!context.mounted) return;
+    if (saved) {
+      Navigator.pop(context);
+    } else if (state.errorMessage != null) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(state.errorMessage!)));
+    }
   }
 
-  Future<void> _makeJourneyVideo(AppState state, StorySession story) async {
-    final storyId = story.dbStoryId;
-    if (storyId == null || storyId.isEmpty) {
-      setState(() => _assemblyStatus = '먼저 동화를 저장해 주세요.');
+  Future<void> _requestStoryJourneyVideo(
+    AppState state,
+    StorySession story,
+  ) async {
+    if (story.dbStoryId == null || story.dbStoryId!.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('동화 저장이 끝나면 영상 작업을 요청할 수 있어요.')),
+      );
       return;
     }
-    setState(() { _assemblingStoryVideo = true; _assemblyStatus = null; });
-    try {
-      for (final chapter in story.chapters) {
-        if (!_isRemoteMediaUrl(chapter.videoUrl)) {
-          if (!mounted) return;
-          setState(() => _assemblyStatus = '${chapter.chapter}번째 장면을 영상으로 만들고 있어요.');
-          await state.generateVideoForChapter(story, chapter);
-          if (!_isRemoteMediaUrl(chapter.videoUrl)) {
-            throw Exception('${chapter.chapter}번째 장면 영상 생성에 실패했어요.');
-          }
-        }
-      }
-      if (!mounted) return;
-      setState(() => _assemblyStatus = '장면을 연결하고 있어요.');
-      final url = await DbService.assembleStoryVideo(storyId);
-      if (mounted) setState(() { story.assembledVideoUrl = url; _assemblyStatus = null; });
-    } catch (error) {
-      if (mounted) setState(() => _assemblyStatus = '완성하지 못했어요. 잠시 후 다시 시도해 주세요. ($error)');
-    } finally {
-      if (mounted) setState(() => _assemblingStoryVideo = false);
+    setState(() => _assemblingVideo = true);
+    final queued = await state.retryStoryJourneyVideo(story);
+    if (!mounted) return;
+    setState(() => _assemblingVideo = false);
+    if (queued && story.assembledVideoStatus != 'completed') {
+      _startJourneyVideoStatusPolling();
     }
+    final message = !queued
+        ? state.errorMessage ?? '영상 작업을 요청하지 못했어요.'
+        : story.assembledVideoStatus == 'waiting_for_images'
+        ? '삽화가 준비되면 영상 합성을 시작해요.'
+        : story.assembledVideoStatus == 'completed'
+        ? '동화 영상이 준비됐어요.'
+        : '영상 작업을 대기열에 넣었어요. 이 화면에서 진행 상태를 확인할 수 있어요.';
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(SnackBar(content: Text(message)));
   }
 
-  Widget _buildJourneyVideo(AppState state, StorySession story) {
-    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      const Text('동화 여정 영상', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
-      if (story.assembledVideoUrl != null)
-        StoryVideoPlayer.network(
-          videoUrl: story.assembledVideoUrl!,
-          title: '완성된 동화 영상',
-          description: '동화의 장면들을 순서대로 이어 만든 영상입니다.',
-          httpHeaders: DbService.mediaHeaders,
+  Widget _buildJourneyVideoStatus(AppState state, StorySession story) {
+    final status = story.assembledVideoStatus;
+    final videoUrl = story.assembledVideoUrl;
+    if (status == 'completed' && videoUrl != null && videoUrl.isNotEmpty) {
+      return Column(
+        children: [
+          Text(
+            '전체 동화 영상 · ${story.chapters.length}장면',
+            style: const TextStyle(
+              color: Colors.white,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+          const SizedBox(height: 8),
+          StoryVideoPlayer.network(
+            videoUrl: videoUrl,
+            title: story.initialPrompt,
+            description: '저장된 삽화를 순서대로 이어 붙이고 장면 전환만 더한 영상이에요.',
+            httpHeaders: DbService.mediaHeaders,
+          ),
+          const SizedBox(height: 12),
+        ],
+      );
+    }
+
+    if (status == 'pending' ||
+        status == 'running' ||
+        status == 'waiting_for_images') {
+      final label = status == 'waiting_for_images'
+          ? '삽화를 준비하고 있어요. 준비되면 영상 합성을 시작해요.'
+          : status == 'pending'
+          ? '영상 생성 대기 중이에요.'
+          : '동화 영상을 만들고 있어요.';
+      return Padding(
+        padding: const EdgeInsets.only(bottom: 12),
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            if (status != 'waiting_for_images') ...[
+              const SizedBox(
+                width: 16,
+                height: 16,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              ),
+              const SizedBox(width: 10),
+            ],
+            Flexible(
+              child: Text(
+                label,
+                textAlign: TextAlign.center,
+                style: const TextStyle(color: AppColors.gray, fontSize: 12),
+              ),
+            ),
+          ],
         ),
-      if (_assemblyStatus != null) Text(_assemblyStatus!, style: const TextStyle(color: AppColors.gray)),
-      TextButton.icon(
-        onPressed: _assemblingStoryVideo ? null : () => _makeJourneyVideo(state, story),
-        icon: _assemblingStoryVideo ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2)) : const Icon(Icons.movie_creation_outlined),
-        label: Text(_assemblingStoryVideo ? '영상 만드는 중' : story.assembledVideoUrl == null ? '동화 영상 만들기' : '동화 영상 다시 만들기'),
+      );
+    }
+
+    if (story.dbStoryId == null) {
+      return const Padding(
+        padding: EdgeInsets.only(bottom: 12),
+        child: Text(
+          '동화를 저장하고 있어요. 저장이 끝나면 영상 생성 상태를 확인할 수 있어요.',
+          textAlign: TextAlign.center,
+          style: TextStyle(color: AppColors.gray, fontSize: 12),
+        ),
+      );
+    }
+
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: Column(
+        children: [
+          if (status == 'failed')
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: Text(
+                story.assembledVideoError ?? '영상 합성에 실패했어요.',
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                  color: Colors.orangeAccent,
+                  fontSize: 12,
+                ),
+              ),
+            )
+          else
+            const Text(
+              '동화 전체 삽화를 모아 영상을 자동 생성합니다.',
+              textAlign: TextAlign.center,
+              style: TextStyle(color: AppColors.gray, fontSize: 12),
+            ),
+          OutlinedButton.icon(
+            onPressed: _assemblingVideo
+                ? null
+                : () => _requestStoryJourneyVideo(state, story),
+            icon: _assemblingVideo
+                ? const SizedBox(
+                    width: 16,
+                    height: 16,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : Icon(
+                    status == 'failed'
+                        ? Icons.refresh_rounded
+                        : Icons.movie_outlined,
+                  ),
+            label: Text(
+              _assemblingVideo
+                  ? '영상 작업 요청 중...'
+                  : status == 'failed'
+                  ? '다시 시도'
+                  : '전체 동화 영상 만들기',
+            ),
+          ),
+        ],
       ),
-    ]);
+    );
   }
 
   Widget _buildStoryCompleteCard(BuildContext context, AppState state) {
+    final story = widget.preloadedStory ?? state.currentStory;
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.all(20),
@@ -2123,13 +2720,16 @@ class _StoryPageState extends State<StoryPage> {
             style: TextStyle(color: AppColors.gray, fontSize: 12, height: 1.5),
           ),
           const SizedBox(height: 16),
-          SizedBox(
-            width: double.infinity,
-            child: ElevatedButton(
-              onPressed: () => _finishStory(context, state),
-              child: const Text('이야기 저장하고 나가기'),
+          if (story != null && !MinhoStoryReplay.isReplay(story))
+            _buildJourneyVideoStatus(state, story),
+          if (widget.preloadedStory == null)
+            SizedBox(
+              width: double.infinity,
+              child: ElevatedButton(
+                onPressed: () => _finishStory(context, state),
+                child: const Text('이야기 저장하고 나가기'),
+              ),
             ),
-          ),
         ],
       ),
     );
@@ -2154,8 +2754,7 @@ class _StoryPageState extends State<StoryPage> {
           TextButton(
             onPressed: () {
               Navigator.pop(context);
-              context.read<AppState>().finishCurrentStory();
-              Navigator.pop(context);
+              unawaited(_finishStory(context, context.read<AppState>()));
             },
             child: const Text('나가기', style: TextStyle(color: AppColors.pink)),
           ),

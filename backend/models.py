@@ -8,6 +8,7 @@ class UserSchema(BaseModel):
     account_id: str
     password: Optional[str] = None
     nickname: str
+    birth: Optional[str] = Field(default=None, max_length=10)
     email: Optional[str] = None
     provider: str = "local"
     provider_id: Optional[str] = None
@@ -41,21 +42,47 @@ class StorySchema(BaseModel):
     prompt: str
     characters: Dict[str, str] = Field(default_factory=dict)
     character_overrides: Dict[str, str] = Field(default_factory=dict)
-    ai_story_id: Optional[str] = Field(default=None, max_length=256)
-    runtime_state: Optional[str] = Field(default=None, max_length=500000)
-    pending_choices: List[str] = Field(default_factory=list, max_length=3)
-    pending_choice_emotions: List[Dict[str, Any]] = Field(default_factory=list, max_length=3)
-    read_progress: int = Field(default=1, ge=0, le=1000)
+    ai_story_id: Optional[str] = None
+    runtime_state: Optional[str] = None
+    pending_choices: List[str] = Field(default_factory=list)
+    pending_choice_emotions: List[Dict[str, Any]] = Field(default_factory=list)
+    read_progress: int = Field(default=1, ge=1)
     created_at: datetime = Field(default_factory=datetime.utcnow)
 
 
 class StoryReadingStateSchema(BaseModel):
-    ai_story_id: str = Field(min_length=1, max_length=256)
-    runtime_state: Optional[str] = Field(default=None, max_length=500000)
-    pending_choices: List[str] = Field(default_factory=list, max_length=3)
-    pending_choice_emotions: List[Dict[str, Any]] = Field(default_factory=list, max_length=3)
-    read_progress: int = Field(ge=0, le=1000)
+    ai_story_id: str
+    runtime_state: Optional[str] = None
+    pending_choices: List[str] = Field(default_factory=list)
+    pending_choice_emotions: List[Dict[str, Any]] = Field(default_factory=list)
+    read_progress: int = Field(default=1, ge=1)
     completed: bool = False
+
+
+class TemporaryEmotionSceneSchema(BaseModel):
+    step_number: int = Field(ge=1, le=8)
+    content: str = Field(default="", max_length=12000)
+    user_choice: Optional[str] = Field(default=None, max_length=1000)
+    offered_choices: List[str] = Field(default_factory=list, max_length=5)
+
+
+class TemporaryEmotionAnalysisSchema(BaseModel):
+    temporary_story_id: str = Field(
+        min_length=1,
+        max_length=128,
+        pattern=r"^mock_[A-Za-z0-9_-]+$",
+    )
+    title: str = Field(min_length=1, max_length=200)
+    scenes: List[TemporaryEmotionSceneSchema] = Field(min_length=1, max_length=8)
+
+
+class TemporaryEmotionExplanationSchema(BaseModel):
+    psych_result: Dict[str, Any]
+
+
+class StoryPsychAnalysisSchema(BaseModel):
+    psych_result: Dict[str, Any]
+    analysis_key: str = Field(min_length=1, max_length=128)
 
 
 class StoryCharactersSchema(BaseModel):
@@ -66,8 +93,6 @@ class StoryCharactersSchema(BaseModel):
 
 class SceneContractSchema(BaseModel):
     version: int = Field(default=1, ge=1, le=1)
-    valid: Optional[bool] = None
-    validation_errors: List[str] = Field(default_factory=list, max_length=20)
     character_key: Optional[str] = Field(default=None, max_length=64)
     scene_goal: Optional[str] = Field(default=None, max_length=180)
     action: Optional[str] = Field(default=None, max_length=40)
@@ -88,8 +113,9 @@ class SceneSchema(BaseModel):
     step_number: int
     story_text: str
     choice_made: Optional[str] = None
-    story_emotion: Optional[Dict[str, Any]] = None
+    offered_choices: List[str] = Field(default_factory=list, max_length=5)
     selected_choice_emotion: Optional[Dict[str, Any]] = None
+    story_emotion: Optional[Dict[str, Any]] = None
     scene_contract: Optional[SceneContractSchema] = None
     video_url: Optional[str] = None
     image_url: Optional[str] = None
@@ -133,6 +159,7 @@ class MediaGenerationSchema(BaseModel):
     )
     scene_contract: Optional[SceneContractSchema] = None
     include_video: bool = False
+    force_regenerate: bool = False
     width: int = Field(default=512, ge=256, le=1536)
     height: int = Field(default=512, ge=256, le=1536)
     flux_steps: int = Field(default=1, ge=1, le=8)
@@ -218,6 +245,8 @@ class AdminNoticeCreateSchema(BaseModel):
     content: str = Field(min_length=2, max_length=5000)
     is_pinned: bool = False
     send_email: bool = False
+    target: str = Field(default="all", pattern=r"^(all|users)$")
+    user_ids: List[str] = Field(default_factory=list, max_length=100)
 
 
 class AdminNoticeUpdateSchema(BaseModel):
@@ -225,6 +254,8 @@ class AdminNoticeUpdateSchema(BaseModel):
     title: str = Field(min_length=2, max_length=120)
     content: str = Field(min_length=2, max_length=5000)
     is_pinned: bool = False
+    target: Optional[str] = Field(default=None, pattern=r"^(all|users)$")
+    user_ids: Optional[List[str]] = Field(default=None, max_length=100)
 
 
 class AdminNoticeEmailSchema(BaseModel):

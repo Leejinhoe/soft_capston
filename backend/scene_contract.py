@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any, Dict, Iterable, Mapping, Optional
 
 
@@ -30,6 +31,10 @@ _ACTION_ALIASES = {
     "travel": "journey",
     "move": "journey",
     "approach": "journey",
+    "climb": "journey",
+    "climbing": "journey",
+    "crawl": "journey",
+    "crawling": "journey",
     "걸어": "journey",
     "걷기": "journey",
     "달리기": "journey",
@@ -58,9 +63,22 @@ _ACTION_ALIASES = {
     "sit down": "sit",
     "앉기": "sit",
     "stand up": "stand",
-    "rest": "idle",
     "일어서기": "stand",
 }
+
+_ACTION_DESCRIPTION_PATTERNS = (
+    ("journey", r"걷|걸어|달리|뛰어|이동|향하|출발|오르|올라|내려|건너|기어|따라가|다가가|접근"),
+    ("investigate", r"찾|살피|관찰|조사|탐색|추적|확인|둘러보|단서"),
+    ("conversation", r"대화|이야기|말하|묻|설득|위로|마음을\s*열|마음을\s*풀"),
+    ("interaction", r"나눠\s*주|나누|건네|받아|손을\s*잡|문을\s*열|열쇠|돕|도와|안아|쓰다듬|고쳐|만들"),
+    ("magic", r"마법|주문|마술|마법을\s*쓰"),
+    ("battle", r"싸우|겨루|맞서|대결|전투"),
+    ("rescue", r"구하|구출|구조|꺼내\s*주"),
+    ("jump", r"뛰어넘|점프|도약"),
+    ("wave", r"손을\s*흔들|흔들어\s*인사|인사하"),
+    ("sit", r"앉아|자리에\s*앉"),
+    ("stand", r"일어서|일어나\s*서"),
+)
 
 _DIRECTION_ALIASES = {
     "toward target": "toward_target",
@@ -94,6 +112,17 @@ def _normalize_action(value: Any) -> Optional[str]:
         return None
     action = _ACTION_ALIASES.get(token, token)
     return action.replace(" ", "_") if action in SUPPORTED_SCENE_ACTIONS else action
+
+
+def _infer_action_from_description(value: Any) -> Optional[str]:
+    """Map a model's natural-language action description to a media action."""
+    text = str(value or "").strip().lower()
+    matches = []
+    for action, pattern in _ACTION_DESCRIPTION_PATTERNS:
+        match = re.search(pattern, text)
+        if match:
+            matches.append((match.start(), action))
+    return min(matches)[1] if matches else None
 
 
 def _normalize_direction(value: Any) -> Optional[str]:
@@ -179,14 +208,14 @@ def normalize_scene_contract(
     character_key: Optional[str] = None,
     source: str = "explicit",
 ) -> Dict[str, Any]:
-    """Normalize a caller-provided contract without guessing unsupported actions."""
+    """Normalize a scene contract while tolerating natural-language model actions."""
 
     payload = dict(raw or {})
     raw_action = payload.get("action") or payload.get("animation_action")
     action = _normalize_action(raw_action)
     errors = []
-    if raw_action and action not in SUPPORTED_SCENE_ACTIONS:
-        errors.append(f"unsupported_action:{_normalize_token(raw_action)}")
+    if action not in SUPPORTED_SCENE_ACTIONS:
+        action = _infer_action_from_description(raw_action)
 
     direction = _normalize_direction(
         payload.get("background_direction") or payload.get("directionality")
@@ -214,6 +243,7 @@ def normalize_scene_contract(
         },
         "scene_goal": _normalize_text(payload.get("scene_goal"), limit=180) or None,
         "action": action if action in SUPPORTED_SCENE_ACTIONS else None,
+        "action_description": _normalize_text(raw_action, limit=180) or None,
         "target": _normalize_text(payload.get("target"), limit=100) or None,
         "required_props": _normalize_list(payload.get("required_props"), limit=8),
         "participant_count": participant_count,
@@ -249,6 +279,8 @@ def apply_scene_contract(
     if action:
         semantics["animation_action"] = action
         context["action_tags"] = [action]
+    if contract.get("action_description"):
+        semantics["action_description"] = contract["action_description"]
     direction = contract.get("background_direction")
     if direction:
         semantics["directionality"] = direction

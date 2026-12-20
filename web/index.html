@@ -12,12 +12,27 @@
   <title>동화 AI</title>
   <link rel="manifest" href="manifest.json">
 
-  <meta name="google-signin-client_id" content="686108984130-gqnqunmopp82qeufhplbpm9buqke9a80.apps.googleusercontent.com">
-
   <script src="https://t1.kakaocdn.net/kakao_js_sdk/2.7.4/kakao.min.js"></script>
 
 </head>
 <body>
+  <script>
+    window.fairytaleSpeak = function(text) {
+      return new Promise(function(resolve) {
+        if (!window.speechSynthesis || !window.SpeechSynthesisUtterance) return resolve(false);
+        window.speechSynthesis.cancel();
+        const utterance = new SpeechSynthesisUtterance(text);
+        utterance.lang = 'ko-KR';
+        const voice = window.speechSynthesis.getVoices().find(v => v.lang.toLowerCase().startsWith('ko'));
+        if (voice) utterance.voice = voice;
+        utterance.rate = 0.9;
+        utterance.onend = () => resolve(true);
+        utterance.onerror = () => resolve(false);
+        window.speechSynthesis.speak(utterance);
+      });
+    };
+    window.fairytaleStopSpeaking = function() { if (window.speechSynthesis) window.speechSynthesis.cancel(); };
+  </script>
   <script src="flutter_bootstrap.js" async></script>
 </body>
 </html>

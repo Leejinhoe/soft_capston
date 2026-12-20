@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, Optional
 
 from hf_media_common import HfMediaError
+from nvidia_media_provider import cosmos_selected, generate_cosmos_video
 from motion_policy import SOLO_ANIMATION_ACTIONS, is_solo_action_semantics
 from scene_contract import apply_scene_contract, normalize_scene_contract
 from story_background_pack import STORY_BACKGROUND_ROUTES, STORY_BACKGROUND_HORIZONS
@@ -28,7 +29,7 @@ LOCAL_VIDEO_MAX_DURATION_SECONDS = min(
 LOCAL_VIDEO_DEFAULT_WIDTH = int(os.getenv("LOCAL_VIDEO_DEFAULT_WIDTH", "960"))
 LOCAL_VIDEO_DEFAULT_HEIGHT = int(os.getenv("LOCAL_VIDEO_DEFAULT_HEIGHT", "480"))
 LOCAL_VIDEO_RENDER_SCALE = min(
-    max(int(os.getenv("LOCAL_VIDEO_RENDER_SCALE", "2")), 1),
+    max(int(os.getenv("LOCAL_VIDEO_RENDER_SCALE", "3")), 1),
     3,
 )
 LOCAL_VIDEO_ENCODER_CRF = min(
@@ -3670,6 +3671,14 @@ async def generate_hf_fairytale_video(
     )
     normalized_frame_rate = frame_rate or LOCAL_VIDEO_FRAME_RATE
     normalized_frames = _normalize_frame_count(num_frames, normalized_frame_rate)
+    if cosmos_selected():
+        return await generate_cosmos_video(
+            image_bytes=image_bytes,
+            prompt=prompt,
+            num_frames=normalized_frames,
+            source_fps=normalized_frame_rate,
+            seed=seed,
+        )
     background_bytes = context.get("background_bytes")
     character_bytes = context.get("character_bytes")
     secondary_character_bytes = context.get("secondary_character_bytes")

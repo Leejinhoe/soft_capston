@@ -1,7 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
-import 'main.dart';
+import 'app_theme.dart';
 import 'models/app_state.dart';
 import 'models/story_model.dart';
 import 'services/api_service.dart';
@@ -53,7 +53,7 @@ class _LetterPageState extends State<LetterPage> {
       final member = cast[index];
       final description = member.sourceDescription?.trim() ?? '';
       return StoryCharacter(
-        name: member.name,
+        name: member.letterDisplayName(ordinal: index + 1),
         role: member.role,
         personality: description.isEmpty ? '이야기 속에서 만난 소중한 친구예요' : description,
         greeting: '안녕! 네 편지를 기다리고 있었어.',
@@ -95,7 +95,7 @@ class _LetterPageState extends State<LetterPage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      backgroundColor: AppColors.bg,
+      backgroundColor: AppColors.pageBackground,
       appBar: AppBar(title: const Text('주인공에게 편지 쓰기')),
       body: Center(
         child: ConstrainedBox(
@@ -131,7 +131,7 @@ class _LetterPageState extends State<LetterPage> {
                     avatar: Text(character.avatarEmoji),
                     label: Text(character.name),
                     selectedColor: AppColors.p600,
-                    backgroundColor: AppColors.card,
+                    backgroundColor: AppColors.pageSurface,
                     labelStyle: const TextStyle(color: Colors.white),
                     side: const BorderSide(color: AppColors.border),
                   );
@@ -174,13 +174,16 @@ class _LetterPageState extends State<LetterPage> {
                       maxLines: 11,
                       maxLength: 800,
                       style: const TextStyle(
-                        color: Color(0xFF4A301C),
+                        color: Color(0xFF2B2118),
                         fontSize: 16,
                         height: 1.65,
                       ),
                       decoration: const InputDecoration(
                         hintText: '안녕, 나는 동화에서 네가 ... 했던 장면이 기억에 남아.\n',
                         hintStyle: TextStyle(color: Color(0x996B4423)),
+                        filled: true,
+                        fillColor: Color(0xFFFFF8E8),
+                        contentPadding: EdgeInsets.all(16),
                         border: InputBorder.none,
                         counterStyle: TextStyle(color: Color(0xFF8F6D48)),
                       ),
@@ -213,7 +216,7 @@ class _LetterPageState extends State<LetterPage> {
                 Container(
                   padding: const EdgeInsets.all(20),
                   decoration: BoxDecoration(
-                    color: AppColors.card,
+                    color: AppColors.pageSurface,
                     borderRadius: BorderRadius.circular(22),
                     border: Border.all(
                       color: AppColors.p500.withValues(alpha: 0.38),

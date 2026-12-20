@@ -7,7 +7,7 @@ import 'package:http/http.dart' as http;
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 
-import '../main.dart';
+import '../app_theme.dart';
 import '../models/story_video.dart';
 
 class StoryVideoPlayer extends StatefulWidget {
@@ -18,12 +18,14 @@ class StoryVideoPlayer extends StatefulWidget {
   final Map<String, String> httpHeaders;
   final bool autoplay;
   final bool loop;
+  final bool inline;
 
   StoryVideoPlayer({
     super.key,
     required StoryVideoClip this.clip,
     this.autoplay = false,
     this.loop = false,
+    this.inline = false,
   }) : videoUrl = null,
        title = clip.title,
        description = clip.description,
@@ -37,6 +39,7 @@ class StoryVideoPlayer extends StatefulWidget {
     this.httpHeaders = const <String, String>{},
     this.autoplay = false,
     this.loop = false,
+    this.inline = false,
   }) : clip = null;
 
   String get source => clip == null ? videoUrl! : 'asset:///${clip!.assetPath}';
@@ -168,10 +171,27 @@ class _StoryVideoPlayerState extends State<StoryVideoPlayer>
 
   @override
   Widget build(BuildContext context) {
+    if (widget.inline) {
+      return AspectRatio(
+        aspectRatio: 1,
+        child: ColoredBox(
+          color: Colors.black,
+          child: _error == null
+              ? Video(controller: _controller, fit: BoxFit.contain)
+              : Center(
+                  child: TextButton.icon(
+                    onPressed: _openVideo,
+                    icon: const Icon(Icons.refresh),
+                    label: const Text('영상을 다시 불러오기'),
+                  ),
+                ),
+        ),
+      );
+    }
     return Container(
       width: double.infinity,
       decoration: BoxDecoration(
-        color: AppColors.card2,
+        color: AppColors.pageSurface,
         borderRadius: BorderRadius.circular(8),
         border: Border.all(color: AppColors.teal.withValues(alpha: 0.4)),
         boxShadow: [

@@ -1,11 +1,22 @@
 import 'package:fairytale_hyeonlim_merged/character_chat_page.dart';
 import 'package:fairytale_hyeonlim_merged/models/app_state.dart';
 import 'package:fairytale_hyeonlim_merged/models/story_model.dart';
+import 'package:fairytale_hyeonlim_merged/services/db_service.dart';
+import 'package:fairytale_hyeonlim_merged/services/minho_story_replay.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
 
 void main() {
+  test('ngrok 주소에만 브라우저 안내 페이지 방지 헤더를 넣는다', () {
+    expect(
+      DbService.tunnelHeadersFor('https://example.ngrok-free.dev'),
+      {'ngrok-skip-browser-warning': 'true'},
+    );
+    expect(DbService.tunnelHeadersFor('https://example.com'), isEmpty);
+    expect(DbService.tunnelHeadersFor('https://ngrok-free.dev.example.com'), isEmpty);
+  });
+
   test('등장인물 응답을 앱 모델로 변환한다', () {
     final character = StoryCharacter.fromJson({
       'name': '별이',
@@ -39,10 +50,7 @@ void main() {
     );
 
     expect(message.isUser, isTrue);
-    expect(message.toJson(), {
-      'role': 'user',
-      'content': '그때 어떤 기분이었어?',
-    });
+    expect(message.toJson(), {'role': 'user', 'content': '그때 어떤 기분이었어?'});
   });
 
   testWidgets('임시 동화에서는 서버 없이 캐릭터 대화를 시작한다', (tester) async {
@@ -80,5 +88,72 @@ void main() {
 
     expect(find.text('그때 어떤 기분이었어?'), findsOneWidget);
     expect(find.textContaining('조금 떨렸지만'), findsOneWidget);
+  });
+
+  testWidgets('저장된 등장인물이 있으면 일반 동화도 서버 대기 없이 연다', (tester) async {
+    final story = StorySession(
+      storyId: 'real-story',
+      genre: '판타지',
+      age: '7-9세',
+      initialPrompt: '민호와 용의 모험',
+      chapters: [StoryChapter(chapter: 1, text: '민호가 용 구름이를 만났어요.')],
+      choices: const [],
+      choiceOptions: const [],
+      vocab: const [],
+      storyCast: const [
+        StoryCastMember(role: 'hero', name: '민호', characterKey: 'male_01'),
+        StoryCastMember(role: 'companion', name: '구름이', characterKey: ''),
+      ],
+    );
+
+    await tester.pumpWidget(
+      ChangeNotifierProvider(
+        create: (_) => AppState(),
+        child: MaterialApp(home: CharacterChatPage(story: story)),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('민호'), findsWidgets);
+    expect(find.text('구름이'), findsWidgets);
+    expect(find.byType(CircularProgressIndicator), findsNothing);
+  });
+
+  testWidgets('민호 동화 대화에서 저장된 전체 캐스트를 고를 수 있다', (tester) async {
+    final story = StorySession(
+      storyId: '${MinhoStoryReplay.prefix}cast-test',
+      genre: '판타지',
+      age: '초등_저학년',
+      initialPrompt: '민호와 구름산의 약속',
+      chapters: [StoryChapter(chapter: 1, text: '민호가 하린 공주와 여우 루루를 만났어요.')],
+      choices: const [],
+      choiceOptions: const [],
+      vocab: const [],
+      characters: const {
+        'hero': '민호',
+        'princess': '하린 공주',
+        'dragon': '푸른 용 구름이',
+        'companion': '여우 루루',
+      },
+      storyCast: const [
+        StoryCastMember(role: 'hero', name: '민호', characterKey: 'male_01'),
+        StoryCastMember(role: 'princess', name: '하린 공주', characterKey: ''),
+        StoryCastMember(role: 'dragon', name: '푸른 용 구름이', characterKey: ''),
+        StoryCastMember(role: 'companion', name: '여우 루루', characterKey: ''),
+      ],
+    );
+
+    await tester.pumpWidget(
+      ChangeNotifierProvider(
+        create: (_) => AppState(),
+        child: MaterialApp(home: CharacterChatPage(story: story)),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    for (final name in ['민호', '하린 공주', '푸른 용 구름이', '여우 루루']) {
+      expect(find.text(name), findsOneWidget);
+    }
+    expect(find.text('누구와 이야기할까요?'), findsOneWidget);
   });
 }

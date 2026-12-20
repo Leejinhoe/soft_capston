@@ -107,56 +107,15 @@ def serialize_media_job_document(job: Dict[str, Any]) -> Dict[str, Any]:
     def request_value(key: str, default: Any = None) -> Any:
         return job.get(key) if job.get(key) is not None else request_payload.get(key, default)
 
-    res = extract_media_result(job) or {}
-    job_status = job.get("status", "pending")
-    if job_status == "pending_cloudflare":
-        job_status = "pending"
-    include_video = request_value("include_video", True)
-
-    image_url = res.get("image_url")
-    if image_url:
-        image_status = "completed"
-    elif job_status in {"failed", "partial", "completed"}:
-        image_status = "failed"
-    elif job_status == "running":
-        image_status = "running"
-    else:
-        image_status = "pending"
-
-    video_url = res.get("video_url")
-    if not include_video:
-        video_status = "not_requested"
-    elif video_url:
-        video_status = "completed"
-    elif job_status in {"failed", "partial", "completed"}:
-        video_status = "failed"
-    elif job_status == "running":
-        video_status = "running"
-    else:
-        video_status = "pending"
-
-    identity_review = job.get("identity_review", "not_verified")
-
     return {
         "job_id": str(job["_id"]),
-        "status": job_status,
+        "status": job.get("status", "pending"),
         "status_url": f"/api/media/jobs/{job['_id']}",
         "created_at": serialize_datetime(job.get("created_at")),
         "updated_at": serialize_datetime(job.get("updated_at")),
         "started_at": serialize_optional_datetime(job.get("started_at")),
         "completed_at": serialize_optional_datetime(job.get("completed_at")),
         "cache_key": job.get("cache_key"),
-        "image": {
-            "status": image_status,
-            "url": image_url,
-            "error_code": job.get("image_error_code") or (job.get("error") if image_status == "failed" else None),
-        },
-        "video": {
-            "status": video_status,
-            "url": video_url,
-            "error_code": job.get("video_error_code") or (job.get("error") if video_status == "failed" else None),
-        },
-        "identity_review": identity_review,
         "request": {
             "story_id": serialize_object_id(
                 job.get("story_id") if job.get("story_id") is not None else request_payload.get("story_id")

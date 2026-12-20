@@ -41,7 +41,11 @@ client = AsyncIOMotorClient(MONGO_DETAILS)
 database = client[MONGO_DATABASE_NAME]
 
 users_collection = database.get_collection("users")
+voice_samples_collection = database.get_collection("voice_samples")
 stories_collection = database.get_collection("stories")
+temporary_emotion_analyses_collection = database.get_collection(
+    "temporary_emotion_analyses"
+)
 vocabularies_collection = database.get_collection("vocabularies")
 fit_vocabulary_collection = database.get_collection("fit_vocabulary")
 visual_vocabulary_collection = database.get_collection("visual_vocabulary")
@@ -50,9 +54,15 @@ reports_collection = database.get_collection("reports")
 user_warnings_collection = database.get_collection("user_warnings")
 notices_collection = database.get_collection("notices")
 email_verifications_collection = database.get_collection("email_verifications")
+password_resets_collection = database.get_collection("password_resets")
 messages_collection = database.get_collection("messages")
+direct_messages_collection = database.get_collection("direct_messages")
+post_scraps_collection = database.get_collection("post_scraps")
+naver_oauth_states_collection = database.get_collection("naver_oauth_states")
 media_jobs_collection = database.get_collection("media_jobs")
+r2_media_index_collection = database.get_collection("r2_media_index")
 character_profiles_collection = database.get_collection("character_profiles")
+media_files_files_collection = database.get_collection(f"{MEDIA_FILES_BUCKET}.files")
 media_files_bucket = AsyncIOMotorGridFSBucket(
     database,
     bucket_name=MEDIA_GRIDFS_BUCKET,
@@ -94,6 +104,44 @@ async def ensure_index(collection, keys, **options):
 
 
 async def init_database() -> None:
+    await ensure_index(
+        direct_messages_collection,
+        [("receiver_id", ASCENDING), ("deleted_by_receiver", ASCENDING), ("created_at", DESCENDING)],
+        name="dm_receiver_box_idx",
+    )
+    await ensure_index(
+        direct_messages_collection,
+        [("sender_id", ASCENDING), ("deleted_by_sender", ASCENDING), ("created_at", DESCENDING)],
+        name="dm_sender_box_idx",
+    )
+    await ensure_index(
+        direct_messages_collection,
+        [("receiver_id", ASCENDING), ("is_read", ASCENDING), ("deleted_by_receiver", ASCENDING)],
+        name="dm_receiver_unread_deleted_idx",
+    )
+    await ensure_index(
+        post_scraps_collection,
+        [("user_id", ASCENDING), ("post_id", ASCENDING)],
+        name="post_scraps_user_post_unique_idx",
+        unique=True,
+    )
+    await ensure_index(
+        post_scraps_collection,
+        [("user_id", ASCENDING), ("created_at", DESCENDING)],
+        name="post_scraps_user_created_idx",
+    )
+    await ensure_index(
+        naver_oauth_states_collection,
+        [("expires_at", ASCENDING)],
+        name="naver_oauth_states_expire_idx",
+        expireAfterSeconds=0,
+    )
+    await ensure_index(
+        temporary_emotion_analyses_collection,
+        [("user_id", ASCENDING), ("temporary_story_id", ASCENDING)],
+        name="temporary_emotion_user_story_unique_idx",
+        unique=True,
+    )
     await ensure_index(notices_collection,
         [("is_published", ASCENDING), ("is_pinned", DESCENDING), ("published_at", DESCENDING)],
         name="notices_published_pinned_idx",
@@ -109,6 +157,16 @@ async def init_database() -> None:
     await ensure_index(email_verifications_collection,
         [("expires_at", ASCENDING)],
         name="email_verifications_expire_idx",
+        expireAfterSeconds=0,
+    )
+    await ensure_index(password_resets_collection,
+        [("key", ASCENDING)],
+        name="password_resets_key_unique_idx",
+        unique=True,
+    )
+    await ensure_index(password_resets_collection,
+        [("expires_at", ASCENDING)],
+        name="password_resets_expire_idx",
         expireAfterSeconds=0,
     )
     await ensure_index(messages_collection,

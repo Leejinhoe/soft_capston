@@ -1,28 +1,34 @@
-import asyncio
+﻿import asyncio
 from contextlib import suppress
 import ast
 import base64
 import hashlib
 import hmac
+import html
 import json
 import logging
 import os
 import re
 import secrets
 import smtplib
+import ssl
 import tempfile
 import time
+from urllib.parse import urlencode, urlsplit
 from email.message import EmailMessage
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from bson import ObjectId
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse, Response
+import httpx
+import r2_storage
+from social_auth import verify_social_token
 from gridfs.errors import NoFile
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError
 
@@ -35,6 +41,7 @@ from account_moderation import (
 from background_assets import select_background_asset
 from story_background_pack import prefers_rear_journey
 from character_assets import (
+    VIDEO_ASSET_QUALITY_TIERS,
     build_character_action_hint,
     select_character_asset,
     select_character_motion_sheet,
@@ -53,17 +60,25 @@ from character_identity import (
 from database import (
     character_profiles_collection,
     community_posts_collection,
+    direct_messages_collection,
     email_verifications_collection,
     fit_vocabulary_collection,
     init_database,
     media_files_bucket,
+    media_files_files_collection,
     media_jobs_collection,
+    r2_media_index_collection,
     messages_collection,
     notices_collection,
+    naver_oauth_states_collection,
+    post_scraps_collection,
+    password_resets_collection,
     reports_collection,
     stories_collection,
+    temporary_emotion_analyses_collection,
     user_warnings_collection,
     users_collection,
+    voice_samples_collection,
     visual_vocabulary_collection,
     vocabularies_collection,
 )
@@ -79,6 +94,7 @@ from media_queue import (
 from media_cache import build_media_cache_key
 from media_revision import render_revision
 from media_quality_gate import evaluate_media_quality
+from story_video_assembly import assemble_scene_videos
 from media_compositor import compose_background_scene, compose_story_scene
 from hf_media_provider import (
     HfMediaError,
@@ -86,6 +102,16 @@ from hf_media_provider import (
     generate_hf_fairytale_image,
     generate_hf_fairytale_video,
     get_hf_media_config,
+)
+from nvidia_media_provider import (
+    flux_selected,
+    flux3_selected,
+    cosmos_selected,
+    nvidia_media_selected,
+    generate_flux_background,
+    generate_flux3_scene,
+    generate_cosmos_video,
+    get_nvidia_media_config,
 )
 from models import (
     AccountWithdrawalSchema,
@@ -106,8 +132,11 @@ from models import (
     StoryCharacterChatSchema,
     StoryCharacterDiscoverySchema,
     StoryCharactersSchema,
-    StorySchema,
     StoryReadingStateSchema,
+    StoryPsychAnalysisSchema,
+    TemporaryEmotionAnalysisSchema,
+    TemporaryEmotionExplanationSchema,
+    StorySchema,
     UserSchema,
     VocabularySchema,
     WarningCreateSchema,
@@ -116,6 +145,7 @@ from models import (
 from story_cast import (
     build_story_cast,
     extract_character_name,
+    normalize_persisted_story_cast,
     normalize_story_characters,
     select_scene_partner,
     select_story_cast_member,
@@ -127,28 +157,182 @@ from scene_contract import (
     validate_scene_contract,
 )
 from visual_vocabulary_seed import load_visual_context, sync_visual_vocabulary
+from story_emotion import analyze_choices
+from colab_story_provider import (
+    ColabStoryError as NvidiaLlmError,
+    chat_with_character as nvidia_chat_with_character,
+    discover_characters as nvidia_discover_characters,
+    explain_story_choices as nvidia_explain_story_choices,
+    explain_word as nvidia_explain_word,
+    generate_story_continue as nvidia_generate_story_continue,
+    generate_story_start as nvidia_generate_story_start,
+    llm_readiness as nvidia_llm_readiness,
+)
 
 logger = logging.getLogger(__name__)
-from fairytale_emotion_service import router as emotion_router
-from story_generator_router import router as story_router
-from motion_asset_request import missing_motion_asset_request
-from hf_space_video import enabled as video_space_enabled, generate_scene_video as generate_space_video
-from motion_asset_candidate import candidate_generation_enabled, generate_candidate, generate_hf_candidate
-from cloudflare_character import enabled as cloudflare_character_enabled, generate_scene as generate_cloudflare_scene, directional_reference
-from hf_space_character import action_for_scene, enabled as space_character_enabled, generate_character as generate_space_character
-from hf_space_character import (
-    CHARACTER_TRIGGER_MAP,
-    build_sdxl_lora_negative_prompt,
-    build_sdxl_scene_prompt,
-    generate_character_sdxl_lora,
-    sdxl_lora_enabled,
-)
-from space_visual_review import review_telescope as review_space_telescope
 
 
 def configured_cors_origins() -> list[str]:
     raw = os.getenv("CORS_ALLOWED_ORIGINS", "")
     return [origin.strip() for origin in raw.split(",") if origin.strip()]
+
+
+def integrated_media_configuration() -> Dict[str, Any]:
+    base_url = (
+        os.getenv("AI_API_BASE_URL") or os.getenv("STORY_API_BASE_URL") or ""
+    ).strip().rstrip("/")
+    if not base_url:
+        return {
+            "mode": "integrated_server",
+            "configured": False,
+            "image_model": "@cf/black-forest-labs/flux-2-klein-4b",
+            "configuration_error": (
+                "DB 서버 환경에 AI_API_BASE_URL을 설정해야 합니다. "
+                "Flutter의 .env 값은 DB 서버에 전달되지 않습니다."
+            ),
+        }
+
+    parsed = urlsplit(base_url)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return {
+            "mode": "integrated_server",
+            "configured": False,
+            "image_model": "@cf/black-forest-labs/flux-2-klein-4b",
+            "configuration_error": "AI_API_BASE_URL은 http(s) URL이어야 합니다.",
+        }
+
+    return {
+        "mode": "integrated_server",
+        "configured": True,
+        "image_model": "@cf/black-forest-labs/flux-2-klein-4b",
+        "configuration_error": None,
+    }
+
+
+def media_provider_readiness() -> Dict[str, Any]:
+    nvidia_config = get_nvidia_media_config()
+    if flux_selected():
+        return nvidia_config
+    if os.getenv("STORY_MEDIA_BACKEND", "local").strip().lower() == "integrated":
+        return integrated_media_configuration()
+
+    provider = get_hf_media_config()
+    configured = bool(provider.get("configured"))
+    return {
+        "mode": "backend_hf_provider",
+        "configured": configured,
+        "image_model": provider.get("image_model"),
+        "configuration_error": None if configured else "HF_TOKEN이 설정되지 않았습니다.",
+    }
+
+
+async def checked_media_provider_readiness() -> Dict[str, Any]:
+    status = media_provider_readiness()
+    if status["mode"] == "nvidia_build_api":
+        return status
+    if status["mode"] != "integrated_server" or not status["configured"]:
+        return status
+
+    base_url = (
+        (os.getenv("AI_API_BASE_URL") or os.getenv("STORY_API_BASE_URL") or "")
+        .strip()
+        .rstrip("/")
+    )
+    try:
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(3.0, connect=1.0),
+            follow_redirects=False,
+        ) as client:
+            response = await client.get(f"{base_url}/health")
+        try:
+            health_payload = response.json()
+        except ValueError:
+            health_payload = {}
+        healthy = (
+            response.status_code == 200
+            and isinstance(health_payload, dict)
+            and health_payload.get("status") in {"ok", "ready"}
+        )
+        status["reachable"] = healthy
+        if not healthy:
+            status["connection_error"] = (
+                f"통합 서버 상태 확인 실패 (HTTP {response.status_code})."
+                if response.status_code != 200
+                else "통합 서버 상태 응답을 확인하지 못했습니다."
+            )
+    except Exception as error:
+        status["reachable"] = False
+        status["connection_error"] = (
+            "통합 서버에 연결할 수 없습니다. Colab 서버와 터널 주소를 확인하세요."
+        )
+        logger.warning(
+            "Integrated media health check failed (host=%s, error=%s).",
+            urlsplit(base_url).hostname or "unknown",
+            type(error).__name__,
+        )
+    return status
+
+
+async def checked_video_provider_readiness() -> Dict[str, Any]:
+    if cosmos_selected():
+        config = get_nvidia_media_config()
+        return {
+            "provider": config["video_provider"],
+            "model": config["video_model"],
+            "configured": config["api_key_configured"],
+            "token_configured": config["api_key_configured"],
+            "reachable": None,
+            "connection_check": "verified_on_generation",
+            "configuration_error": config["configuration_error"],
+        }
+    base_url = os.getenv("VIDEO_API_BASE_URL", "").strip().rstrip("/")
+    token_configured = bool(os.getenv("VIDEO_API_TOKEN", "").strip())
+    status: Dict[str, Any] = {
+        "provider": "comfyui-t4",
+        "model": "ltxv-2b-0.9.8-distilled-iq4_nl.gguf",
+        "configured": bool(base_url and token_configured),
+        "token_configured": token_configured,
+        "reachable": False,
+    }
+    if not base_url or not token_configured:
+        status["configuration_error"] = (
+            "DB 서버 .env에 VIDEO_API_BASE_URL과 VIDEO_API_TOKEN을 설정해 주세요."
+        )
+        return status
+
+    parsed = urlsplit(base_url)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        status["configured"] = False
+        status["configuration_error"] = "VIDEO_API_BASE_URL은 http(s) URL이어야 합니다."
+        return status
+
+    try:
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(4.0, connect=2.0),
+            follow_redirects=False,
+        ) as client:
+            response = await client.get(f"{base_url}/health")
+        try:
+            health_payload = response.json()
+        except ValueError:
+            health_payload = {}
+        status["reachable"] = (
+            response.status_code == 200
+            and isinstance(health_payload, dict)
+            and health_payload.get("status") == "ready"
+        )
+        if not status["reachable"]:
+            status["connection_error"] = (
+                f"영상 서버 상태 확인 실패 (HTTP {response.status_code})."
+            )
+    except Exception as error:
+        status["connection_error"] = "영상 서버에 연결할 수 없습니다. Colab 주소와 세션을 확인해 주세요."
+        logger.warning(
+            "Video provider health check failed (host=%s, error=%s).",
+            parsed.hostname or "unknown",
+            type(error).__name__,
+        )
+    return status
 
 
 def route_access_policy(path: str, method: str) -> str:
@@ -161,9 +345,14 @@ def route_access_policy(path: str, method: str) -> str:
         r"/api/media/characters/[a-zA-Z0-9_-]+", path
     ):
         return "admin"
+    if path == "/api/users/me" or path.startswith("/api/users/me/"):
+        return "authenticated"
     if re.fullmatch(r"/api/users/by-account/[^/]+", path):
         return "account_owner"
-    if re.fullmatch(r"/api/users/[^/]+/(?:stories|vocabularies)", path):
+    if re.fullmatch(
+        r"/api/users/[^/]+/(?:stories|vocabularies|emotion-summary|temporary-emotion-analyses(?:/[^/]+)?)",
+        path,
+    ):
         return "user_resource_owner"
     if re.fullmatch(r"/api/users/[^/]+(?:/(?:profile|password))?", path) and (
         normalized_method in {"DELETE", "PUT", "PATCH"}
@@ -172,6 +361,12 @@ def route_access_policy(path: str, method: str) -> str:
     if path.startswith("/api/media/"):
         return "authenticated"
     if path == "/api/auth/session" and normalized_method == "GET":
+        return "authenticated"
+    if path.startswith("/api/messages/") or path == "/api/messages":
+        return "authenticated"
+    if normalized_method == "GET" and re.fullmatch(
+        r"/api/stories/[^/]+/(?:emotion-analysis|psych-analysis)", path
+    ):
         return "authenticated"
     if path == "/api/vocabularies/add" and normalized_method == "POST":
         return "authenticated"
@@ -195,40 +390,46 @@ def route_access_policy(path: str, method: str) -> str:
         return "authenticated"
     return "public"
 
+
+def account_is_blocked(user: Dict[str, Any]) -> bool:
+    blocked = {"deleted", "banned", "suspended"}
+    return any(str(user.get(field) or "").strip().lower() in blocked
+               for field in ("account_status", "status"))
+
+
+async def session_user(auth: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    uid = str(auth.get("uid") or "")
+    if not ObjectId.is_valid(uid):
+        return None
+    return await users_collection.find_one({"_id": ObjectId(uid)})
+
 app = FastAPI(
     title="Fairytale Backend",
     description="FastAPI and MongoDB backend",
 )
-app.include_router(emotion_router)
-app.include_router(story_router)
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=configured_cors_origins(),
-    allow_origin_regex=r"https?://(localhost|127\.0\.0\.1)(:\d+)?$",
-    allow_credentials=True,
-    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type", "X-Test-Key"],
-)
-
 
 @app.middleware("http")
 async def protect_sensitive_routes(request: Request, call_next):
     path = request.url.path
     method = request.method.upper()
-    test_key = os.getenv('TEST_DEPLOY_ACCESS_KEY', '').strip()
-    if test_key and method != 'OPTIONS' and path not in ('/', '/health'):
-        supplied = request.headers.get('x-test-key', '')
-        if not hmac.compare_digest(test_key, supplied):
-            return JSONResponse(status_code=403, content={'detail': 'Test server access required.'})
     policy = route_access_policy(path, method)
     if policy == "public":
+        authorization = request.headers.get("authorization")
+        if authorization:
+            try:
+                auth = verify_access_token(authorization)
+                user = await session_user(auth)
+                if user and not account_is_blocked(user):
+                    request.state.auth = auth
+            except Exception:
+                pass
         return await call_next(request)
 
     user_match = re.fullmatch(r"/api/users/([^/]+)(?:/(?:profile|password))?", path)
     account_lookup_match = re.fullmatch(r"/api/users/by-account/([^/]+)", path)
     user_resource_match = re.fullmatch(
-        r"/api/users/([^/]+)/(?:stories|vocabularies)", path
+        r"/api/users/([^/]+)/(?:stories|vocabularies|emotion-summary|temporary-emotion-analyses(?:/[^/]+)?)",
+        path,
     )
 
     try:
@@ -238,6 +439,11 @@ async def protect_sensitive_routes(request: Request, call_next):
             status_code=401,
             content={"detail": "Authentication is required."},
         )
+
+    user = await session_user(auth)
+    if not user or account_is_blocked(user):
+        return JSONResponse(status_code=401, content={"detail": "User session is no longer valid."})
+    request.state.session_user = user
 
     if policy == "admin" and not is_admin_account_id(auth.get("account_id")):
         return JSONResponse(
@@ -268,11 +474,50 @@ class UserUpdateSchema(BaseModel):
     email_verification_token: Optional[str] = None
     phone: Optional[str] = None
     address: Optional[str] = None
+    bio: Optional[str] = Field(default=None, max_length=300)
+
+
+class DirectMessageCreateSchema(BaseModel):
+    receiver_id: str = Field(min_length=1, max_length=128)
+    content: str = Field(min_length=1, max_length=300)
+    reply_to: Optional[str] = Field(default=None, max_length=64)
+
+
+class NaverLoginSchema(BaseModel):
+    code: str = Field(min_length=1, max_length=2048)
+    state: str = Field(min_length=1, max_length=256)
+
+
+class SocialTokenSchema(BaseModel):
+    token: str = Field(min_length=1, max_length=8192)
+    token_type: Optional[str] = Field(default=None, max_length=20)
+
+
+class VoiceSelectionSchema(BaseModel):
+    id: str = Field(min_length=1, max_length=40)
+
+
+class VoiceRenameSchema(BaseModel):
+    name: str = Field(min_length=1, max_length=50)
 
 
 class PasswordChangeSchema(BaseModel):
     current_password: str
     new_password: str
+
+
+class PasswordResetRequestSchema(BaseModel):
+    account_id: str = Field(min_length=1, max_length=100)
+    email: str = Field(min_length=5, max_length=254)
+
+
+class PasswordResetVerifySchema(PasswordResetRequestSchema):
+    code: str = Field(min_length=6, max_length=6)
+
+
+class PasswordResetConfirmSchema(BaseModel):
+    reset_token: str = Field(min_length=20, max_length=200)
+    new_password: str = Field(min_length=9, max_length=16)
 
 
 class LikeSchema(BaseModel):
@@ -282,6 +527,7 @@ class LikeSchema(BaseModel):
 class OwnerActionSchema(BaseModel):
     account_id: Optional[str] = None
     user_id: Optional[str] = None
+    delete_story: bool = False
 
 
 class StoryUpdateSchema(BaseModel):
@@ -292,6 +538,11 @@ class StoryUpdateSchema(BaseModel):
 class AdminVisibilitySchema(BaseModel):
     account_id: str
     is_hidden: bool
+
+
+class AdminUserStatusSchema(BaseModel):
+    status: str
+    reason: str = ""
 
 
 GENRE_EMOJIS = {
@@ -324,11 +575,18 @@ MEDIA_JOB_HEARTBEAT_SECONDS = max(
 )
 MEDIA_MAX_ACTIVE_JOBS_PER_USER = max(
     1,
-    int(os.getenv("MEDIA_MAX_ACTIVE_JOBS_PER_USER", "3")),
+    int(os.getenv("MEDIA_MAX_ACTIVE_JOBS_PER_USER", "12")),
 )
 MEDIA_GENERATION_WORKER_ID = f"fastapi-{secrets.token_hex(4)}"
+JOURNEY_VIDEO_WORKER_INTERVAL_SECONDS = 2
+JOURNEY_VIDEO_STALE_SECONDS = 20 * 60
+JOURNEY_VIDEO_MAX_ATTEMPTS = 3
+JOURNEY_VIDEO_MAX_IMAGE_BYTES = 10_000_000
+JOURNEY_VIDEO_MAX_TOTAL_IMAGE_BYTES = 150_000_000
+JOURNEY_VIDEO_MAX_OUTPUT_BYTES = 30_000_000
 media_job_sync_task: Optional[asyncio.Task] = None
 media_generation_worker_task: Optional[asyncio.Task] = None
+journey_video_worker_task: Optional[asyncio.Task] = None
 media_enqueue_locks: Dict[str, asyncio.Lock] = {}
 notice_email_tasks: set[asyncio.Task] = set()
 
@@ -375,25 +633,35 @@ def _secret_digest(value: str) -> str:
 
 def _smtp_settings() -> Dict[str, Any]:
     host = os.getenv("SMTP_HOST", "").strip()
-    sender = (os.getenv("SMTP_FROM") or os.getenv("SMTP_USER") or "").strip()
+    username = (os.getenv("SMTP_USERNAME") or os.getenv("SMTP_USER") or "").strip()
+    sender = (
+        os.getenv("SMTP_FROM_EMAIL")
+        or os.getenv("SMTP_FROM")
+        or username
+        or ""
+    ).strip()
     password = os.getenv("SMTP_PASSWORD", "")
     try:
         port = int(os.getenv("SMTP_PORT", "587"))
     except ValueError:
         port = 587
-    use_tls = os.getenv("SMTP_USE_TLS", "true").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }
+    truthy = {"1", "true", "yes", "on"}
+    ssl_value = os.getenv("SMTP_USE_SSL")
+    starttls_value = os.getenv("SMTP_USE_STARTTLS")
+    use_ssl = port == 465 if ssl_value is None else ssl_value.strip().lower() in truthy
+    use_starttls = (
+        not use_ssl and port != 25
+        if starttls_value is None
+        else starttls_value.strip().lower() in truthy
+    )
     return {
         "host": host,
         "port": port,
         "sender": sender,
-        "username": os.getenv("SMTP_USER", "").strip(),
+        "username": username,
         "password": password,
-        "use_tls": use_tls,
+        "use_ssl": use_ssl,
+        "use_starttls": use_starttls,
     }
 
 
@@ -402,31 +670,98 @@ def smtp_is_configured() -> bool:
     return bool(settings["host"] and settings["sender"])
 
 
-def send_smtp_message(*, recipient: str, subject: str, body: str) -> None:
+def send_smtp_message(
+    *, recipient: str, subject: str, body: str, html_body: Optional[str] = None
+) -> None:
     settings = _smtp_settings()
     if not settings["host"] or not settings["sender"]:
-        raise RuntimeError("SMTP_HOST와 SMTP_FROM 설정이 필요합니다.")
+        raise RuntimeError("SMTP_HOST와 SMTP_FROM_EMAIL (또는 SMTP_FROM) 설정이 필요합니다.")
 
     message = EmailMessage()
     message["Subject"] = subject
     message["From"] = settings["sender"]
     message["To"] = recipient
     message.set_content(body)
+    if html_body:
+        message.add_alternative(html_body, subtype="html")
 
-    if settings["use_tls"]:
-        with smtplib.SMTP(settings["host"], settings["port"], timeout=20) as server:
-            server.ehlo()
-            server.starttls()
-            server.ehlo()
+    if settings["use_ssl"]:
+        with smtplib.SMTP_SSL(
+            settings["host"],
+            settings["port"],
+            timeout=20,
+            context=ssl.create_default_context(),
+        ) as server:
             if settings["username"] and settings["password"]:
                 server.login(settings["username"], settings["password"])
             server.send_message(message)
         return
 
     with smtplib.SMTP(settings["host"], settings["port"], timeout=20) as server:
+        if settings["use_starttls"]:
+            server.ehlo()
+            server.starttls(context=ssl.create_default_context())
+            server.ehlo()
         if settings["username"] and settings["password"]:
             server.login(settings["username"], settings["password"])
         server.send_message(message)
+
+
+def render_email_verification_html(code: str, ttl_minutes: int) -> str:
+    safe_code = html.escape(code)
+    return f"""<!doctype html>
+<html lang="ko">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"></head>
+<body style="margin:0;padding:0;background:#f4f1fb;font-family:Arial,'Malgun Gothic',sans-serif;color:#26133d;">
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f4f1fb;padding:32px 12px;">
+    <tr><td align="center">
+      <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:520px;background:#fff;border-radius:20px;overflow:hidden;">
+        <tr><td style="padding:24px 28px;background:#8b5cf6;background-image:linear-gradient(135deg,#8b5cf6,#ec4899);color:#fff;">
+          <div style="font-size:22px;font-weight:700;">📖 AI Fairy Tale</div>
+          <div style="margin-top:5px;font-size:13px;color:#f3e8ff;">AI와 함께 만드는 나만의 동화</div>
+        </td></tr>
+        <tr><td style="padding:30px 28px;">
+          <h1 style="margin:0 0 12px;font-size:21px;">이메일 주소를 확인해 주세요</h1>
+          <p style="margin:0;font-size:15px;line-height:1.7;color:#514663;">회원가입을 완료하려면 아래 인증번호를 입력해 주세요.</p>
+          <div style="margin:24px 0;padding:20px 12px;text-align:center;background:#f7f2ff;border:1px solid #e9ddff;border-radius:14px;">
+            <span style="font-size:32px;font-weight:700;letter-spacing:9px;color:#6d28d9;">{safe_code}</span>
+          </div>
+          <p style="margin:0;font-size:14px;line-height:1.7;color:#6b6178;">인증번호는 발송 시점부터 {ttl_minutes}분 동안 유효합니다. 본인이 요청하지 않았다면 이 메일을 무시하셔도 됩니다.</p>
+        </td></tr>
+        <tr><td style="padding:18px 28px;background:#faf8ff;border-top:1px solid #ede9fe;font-size:12px;line-height:1.6;color:#8a7fa8;">이 메일은 동화 AI 회원가입 인증을 위해 발송되었습니다.</td></tr>
+      </table>
+    </td></tr>
+  </table>
+</body>
+</html>"""
+
+
+def render_notice_email_html(title: str, content: str) -> str:
+    safe_title = html.escape(title)
+    safe_content = html.escape(content.replace('\r\n', '\n').replace('\r', '\n')).replace('\n', '<br>\n')
+    return f"""<!doctype html>
+<html lang="ko">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"></head>
+<body style="margin:0;padding:0;background:#f4f1fb;font-family:Arial,'Malgun Gothic',sans-serif;color:#26133d;">
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f4f1fb;padding:32px 12px;">
+    <tr><td align="center">
+      <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:520px;background:#fff;border-radius:20px;overflow:hidden;">
+        <tr><td style="padding:24px 28px;background:#8b5cf6;background-image:linear-gradient(135deg,#8b5cf6,#ec4899);color:#fff;">
+          <div style="font-size:22px;font-weight:700;">📖 AI Fairy Tale</div>
+          <div style="margin-top:5px;font-size:13px;color:#f3e8ff;">AI와 함께 만드는 나만의 동화</div>
+        </td></tr>
+        <tr><td style="padding:30px 28px;">
+          <div style="margin-bottom:12px;font-size:13px;font-weight:700;color:#7c3aed;">공지사항</div>
+          <h1 style="margin:0 0 20px;font-size:21px;line-height:1.5;overflow-wrap:anywhere;word-break:break-word;">{safe_title}</h1>
+          <div style="padding:20px;background:#f7f2ff;border:1px solid #e9ddff;border-radius:14px;font-size:15px;line-height:1.8;color:#514663;overflow-wrap:anywhere;word-break:break-word;">{safe_content}</div>
+          <p style="margin:22px 0 0;font-size:14px;line-height:1.7;color:#6b6178;">항상 AI Fairy Tale과 함께해 주셔서 감사합니다.</p>
+        </td></tr>
+        <tr><td style="padding:18px 28px;background:#faf8ff;border-top:1px solid #ede9fe;font-size:12px;line-height:1.6;color:#8a7fa8;">이 메일은 AI Fairy Tale 공지사항을 안내하기 위해 발송되었습니다.</td></tr>
+      </table>
+    </td></tr>
+  </table>
+</body>
+</html>"""
 
 
 async def consume_email_verification_token(email: str, token: Optional[str]) -> None:
@@ -553,10 +888,163 @@ async def authenticated_user_profile(request: Request) -> Dict[str, Any]:
     user_id = authenticated_user_id(request)
     if not ObjectId.is_valid(user_id):
         raise HTTPException(status_code=401, detail="Invalid authenticated user.")
-    user = await users_collection.find_one({"_id": ObjectId(user_id)})
-    if not user or user.get("account_status") == "deleted":
+    user = getattr(request.state, "session_user", None) or await users_collection.find_one({"_id": ObjectId(user_id)})
+    if not user or account_is_blocked(user):
         raise HTTPException(status_code=401, detail="User session is no longer valid.")
     return user
+
+
+@app.get("/api/users/me/voice-sample")
+async def get_voice_sample(request: Request):
+    user = await authenticated_user_profile(request)
+    sample = user.get("voice_sample")
+    if not sample:
+        raise HTTPException(status_code=404, detail="저장된 목소리가 없어요.")
+    return Response(content=bytes(sample), media_type="audio/wav",
+                    headers={"Cache-Control": "private, no-store"})
+
+
+@app.put("/api/users/me/voice-sample")
+async def put_voice_sample(request: Request):
+    user = await authenticated_user_profile(request)
+    data = bytearray()
+    async for chunk in request.stream():
+        data.extend(chunk)
+        if len(data) > 1_000_000:
+            raise HTTPException(status_code=413, detail="녹음 파일이 너무 커요.")
+    if len(data) < 44 or data[:4] != b"RIFF" or data[8:12] != b"WAVE":
+        raise HTTPException(status_code=400, detail="올바른 WAV 녹음이 아니에요.")
+    result = await users_collection.update_one(
+        {"_id": user["_id"], "account_status": {"$ne": "deleted"}},
+        {"$set": {"voice_sample": bytes(data)}},
+    )
+    if not result.matched_count:
+        raise HTTPException(status_code=401, detail="User session is no longer valid.")
+    return {"saved": True}
+
+
+@app.delete("/api/users/me/voice-sample")
+async def delete_voice_sample(request: Request):
+    user = await authenticated_user_profile(request)
+    await users_collection.update_one({"_id": user["_id"]}, {"$unset": {"voice_sample": "", "voice_sample_name": ""}})
+    return {"deleted": True}
+
+
+async def owned_voice_sample(sample_id: str, user: dict):
+    if not ObjectId.is_valid(sample_id):
+        raise HTTPException(status_code=404, detail="목소리를 찾을 수 없어요.")
+    sample = await voice_samples_collection.find_one({"_id": ObjectId(sample_id), "owner_id": user["_id"]})
+    if not sample:
+        raise HTTPException(status_code=404, detail="목소리를 찾을 수 없어요.")
+    return sample
+
+
+@app.get("/api/users/me/voice-samples")
+async def list_voice_samples(request: Request):
+    user = await authenticated_user_profile(request)
+    items = [{"id": "legacy", "name": user.get("voice_sample_name") or "기존 녹음"}] if user.get("voice_sample") else []
+    async for sample in voice_samples_collection.find({"owner_id": user["_id"]}, {"name": 1}).sort("created_at", -1):
+        items.append({"id": str(sample["_id"]), "name": sample.get("name", "녹음")})
+    selected = user.get("selected_voice_sample_id") or ("legacy" if user.get("voice_sample") else "default")
+    if selected != "default" and not any(item["id"] == selected for item in items):
+        selected = "default"
+    return {"items": items, "selected_id": selected}
+
+
+@app.post("/api/users/me/voice-samples")
+async def add_voice_sample(request: Request, audio: UploadFile = File(...), name: str = Query(..., min_length=1, max_length=50)):
+    user = await authenticated_user_profile(request)
+    name = name.strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="목소리 이름을 입력해 주세요.")
+    data = await audio.read(1_000_001)
+    if len(data) > 1_000_000:
+        raise HTTPException(status_code=413, detail="녹음 파일이 너무 커요.")
+    if len(data) < 44 or data[:4] != b"RIFF" or data[8:12] != b"WAVE":
+        raise HTTPException(status_code=400, detail="올바른 WAV 녹음이 아니에요.")
+    result = await voice_samples_collection.insert_one({"owner_id": user["_id"], "name": name,
+                                                        "audio": data, "created_at": datetime.utcnow()})
+    return {"id": str(result.inserted_id), "name": name}
+
+
+@app.get("/api/users/me/voice-samples/{sample_id}/audio")
+async def get_voice_sample_by_id(sample_id: str, request: Request):
+    user = await authenticated_user_profile(request)
+    data = user.get("voice_sample") if sample_id == "legacy" else (await owned_voice_sample(sample_id, user)).get("audio")
+    if not data:
+        raise HTTPException(status_code=404, detail="목소리를 찾을 수 없어요.")
+    return Response(content=bytes(data), media_type="audio/wav", headers={"Cache-Control": "private, no-store"})
+
+
+@app.patch("/api/users/me/voice-samples/{sample_id}")
+async def rename_voice_sample(sample_id: str, payload: VoiceRenameSchema, request: Request):
+    user = await authenticated_user_profile(request)
+    name = payload.name.strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="목소리 이름을 입력해 주세요.")
+    if sample_id == "legacy":
+        if not user.get("voice_sample"):
+            raise HTTPException(status_code=404, detail="목소리를 찾을 수 없어요.")
+        await users_collection.update_one({"_id": user["_id"]}, {"$set": {"voice_sample_name": name}})
+    else:
+        await owned_voice_sample(sample_id, user)
+        result = await voice_samples_collection.update_one(
+            {"_id": ObjectId(sample_id), "owner_id": user["_id"]}, {"$set": {"name": name}}
+        )
+        if not result.matched_count:
+            raise HTTPException(status_code=404, detail="목소리를 찾을 수 없어요.")
+    return {"id": sample_id, "name": name}
+
+
+@app.put("/api/users/me/voice-samples/{sample_id}/audio")
+async def replace_voice_sample_audio(sample_id: str, request: Request):
+    user = await authenticated_user_profile(request)
+    if sample_id == "legacy":
+        if not user.get("voice_sample"):
+            raise HTTPException(status_code=404, detail="목소리를 찾을 수 없어요.")
+    else:
+        await owned_voice_sample(sample_id, user)
+    data = bytearray()
+    async for chunk in request.stream():
+        data.extend(chunk)
+        if len(data) > 1_000_000:
+            raise HTTPException(status_code=413, detail="녹음 파일이 너무 커요.")
+    if len(data) < 44 or data[:4] != b"RIFF" or data[8:12] != b"WAVE":
+        raise HTTPException(status_code=400, detail="올바른 WAV 녹음이 아니에요.")
+    if sample_id == "legacy":
+        result = await users_collection.update_one({"_id": user["_id"]}, {"$set": {"voice_sample": bytes(data)}})
+    else:
+        result = await voice_samples_collection.update_one(
+            {"_id": ObjectId(sample_id), "owner_id": user["_id"]}, {"$set": {"audio": bytes(data)}}
+        )
+    if not result.matched_count:
+        raise HTTPException(status_code=404, detail="목소리를 찾을 수 없어요.")
+    return {"saved": True}
+
+
+@app.put("/api/users/me/voice-samples/selection")
+async def select_voice_sample(payload: VoiceSelectionSchema, request: Request):
+    user = await authenticated_user_profile(request)
+    if payload.id == "legacy":
+        if not user.get("voice_sample"):
+            raise HTTPException(status_code=404, detail="목소리를 찾을 수 없어요.")
+    elif payload.id != "default":
+        await owned_voice_sample(payload.id, user)
+    await users_collection.update_one({"_id": user["_id"]}, {"$set": {"selected_voice_sample_id": payload.id}})
+    return {"selected_id": payload.id}
+
+
+@app.delete("/api/users/me/voice-samples/{sample_id}")
+async def delete_voice_sample_by_id(sample_id: str, request: Request):
+    user = await authenticated_user_profile(request)
+    if sample_id == "legacy":
+        await users_collection.update_one({"_id": user["_id"]}, {"$unset": {"voice_sample": "", "voice_sample_name": ""}})
+    else:
+        await owned_voice_sample(sample_id, user)
+        await voice_samples_collection.delete_one({"_id": ObjectId(sample_id), "owner_id": user["_id"]})
+    await users_collection.update_one({"_id": user["_id"], "selected_voice_sample_id": sample_id},
+                                      {"$set": {"selected_voice_sample_id": "default"}})
+    return {"deleted": True}
 
 
 def is_shared_character_asset(metadata: Dict[str, Any]) -> bool:
@@ -565,13 +1053,25 @@ def is_shared_character_asset(metadata: Dict[str, Any]) -> bool:
     return asset_role.startswith("character_") and bool(character_key)
 
 
+def story_owner_ids(user: Dict[str, Any]) -> list:
+    """Include the public IDs used by the older app-integration server."""
+    values = [str(user["_id"]), user["_id"]]
+    for field in ("id", "social_id", "kakao_id"):
+        value = str(user.get(field) or "").strip()
+        if value and value not in values:
+            values.append(value)
+    return values
+
+
 async def require_story_owner(story_id: str, request: Request) -> Dict[str, Any]:
     story_object_id = require_object_id(story_id, "story_id")
     story = await stories_collection.find_one({"_id": story_object_id})
     if not story:
         raise HTTPException(status_code=404, detail="Story not found.")
     if not owner_matches(story.get("user_id"), authenticated_user_id(request)):
-        raise HTTPException(status_code=403, detail="Only the story owner can modify it.")
+        user = await authenticated_user_profile(request)
+        if str(story.get("user_id")) not in {str(value) for value in story_owner_ids(user)}:
+            raise HTTPException(status_code=403, detail="Only the story owner can modify it.")
     return story
 
 
@@ -736,6 +1236,8 @@ async def load_semantic_partner_profile(
 
 
 async def ensure_active_character_profile(character_key: Optional[str]) -> None:
+    if os.getenv("STORY_MEDIA_BACKEND", "local").strip().lower() == "integrated":
+        return
     if character_key and not await load_active_character_profile(character_key):
         raise HTTPException(status_code=404, detail="Active character profile not found.")
 
@@ -759,6 +1261,10 @@ async def ensure_story_character_profile(
         if isinstance(member, dict)
     }
     if normalized_key not in allowed_keys:
+        logger.warning(
+            "Story media cast mismatch: story_id=%s requested=%s allowed=%s",
+            story_id, normalized_key, sorted(allowed_keys),
+        )
         raise HTTPException(
             status_code=409,
             detail="Selected character does not belong to this story cast.",
@@ -817,14 +1323,32 @@ async def load_story_cast(story_id: Optional[str]) -> list:
     )
     if not story:
         return []
-    story_cast = (story or {}).get("story_cast")
-    if isinstance(story_cast, list) and story_cast:
-        return story_cast
-
     characters = normalize_story_characters((story or {}).get("characters"))
     overrides = normalize_story_character_overrides(
         (story or {}).get("character_overrides")
     )
+    story_cast = (story or {}).get("story_cast")
+    if isinstance(story_cast, list) and story_cast:
+        repaired_cast = normalize_persisted_story_cast(story_cast, characters)
+        hero = next((member for member in repaired_cast if member.get("role") == "hero"), None)
+        selected_key = overrides.get("hero")
+        if hero and selected_key and hero.get("character_key") != selected_key:
+            # Repair from the saved user selection, never from an arbitrary media request.
+            selected_cast = await build_persistent_story_cast(
+                {"hero": hero.get("source_description") or hero.get("name") or "주인공"},
+                story.get("genre"),
+                {"hero": selected_key},
+            )
+            replacement = {**selected_cast[0], "name": hero.get("name")}
+            repaired_cast = [replacement if member is hero else member for member in repaired_cast]
+        if repaired_cast != story_cast:
+            await stories_collection.update_one(
+                {"_id": ObjectId(story_id)},
+                {"$set": {"story_cast": repaired_cast, "character_identity_locked": True}},
+            )
+            logger.info("Repaired stored story character identities: story_id=%s", story_id)
+        return repaired_cast
+
     if not characters and overrides:
         characters = {
             role: "The selected story character"
@@ -913,6 +1437,29 @@ async def upload_generated_media_file(
     }
     if extra_metadata:
         metadata.update(extra_metadata)
+    if r2_storage.enabled() and media_kind in {"image", "video"}:
+        if len(content) > 128 * 1024 * 1024:
+            raise ValueError("Generated media exceeds the 128 MiB R2 limit.")
+        file_id = ObjectId()
+        key = r2_storage.object_key(story_id, media_kind, str(file_id))
+        digest = await r2_storage.put(key, content, content_type)
+        try:
+            await r2_media_index_collection.insert_one({
+                "_id": file_id,
+                "key": key,
+                "sha256": digest,
+                "size": len(content),
+                "metadata": metadata,
+            })
+        except Exception:
+            try:
+                await r2_storage.delete(key)
+            except Exception:
+                logger.exception("Failed to clean up an unindexed R2 object")
+            raise
+        file_id_text = str(file_id)
+        return {"file_id": file_id_text,
+                "url": build_media_file_url(file_id_text, media_kind)}
     file_id = await media_files_bucket.upload_from_stream(
         filename,
         content,
@@ -923,24 +1470,6 @@ async def upload_generated_media_file(
         "file_id": file_id_text,
         "url": build_media_file_url(file_id_text, media_kind),
     }
-
-
-async def existing_scene_image(story_id: Optional[str], step_number: Optional[int]):
-    if not story_id or step_number is None or not ObjectId.is_valid(story_id):
-        return None
-    story = await stories_collection.find_one(
-        {"_id": ObjectId(story_id)}, {"scenes": 1}
-    )
-    for scene in (story or {}).get("scenes", []):
-        if scene.get("step_number") != step_number or not scene.get("image_url"):
-            continue
-        file_id = serialize_object_id(scene.get("image_file_id"))
-        if not file_id:
-            match = re.search(r"/api/media/images/([0-9a-fA-F]{24})$", str(scene["image_url"]))
-            file_id = match.group(1) if match else None
-        if file_id:
-            return {"file_id": file_id, "url": scene["image_url"]}
-    return None
 
 
 def inspect_generated_media(
@@ -1036,6 +1565,25 @@ def bind_scene_contract_participants(
     return bound
 
 
+def use_solo_scene_when_partner_unavailable(
+    contract: Dict[str, Any], motion_plan: Dict[str, Any]
+) -> tuple[Dict[str, Any], Dict[str, Any]]:
+    """Relax only missing-partner visual constraints, preserving cast validation."""
+    errors = set(contract.get("validation_errors") or [])
+    if not errors or not errors.issubset({"partner_required", "action_requires_partner"}):
+        return contract, motion_plan
+    solo = dict(contract)
+    solo["original_action"] = solo.get("action")
+    solo["action"] = "stand"
+    solo["requires_partner"] = False
+    solo["validation_errors"] = []
+    solo["validation_errors"] = validate_scene_contract(solo)
+    solo["valid"] = not solo["validation_errors"]
+    plan = dict(motion_plan)
+    plan.update({"action": "stand", "requires_partner": False})
+    return solo, plan
+
+
 async def download_gridfs_file(file_id: str) -> bytes:
     object_id = coerce_object_id(file_id)
     if object_id is None:
@@ -1053,6 +1601,97 @@ async def download_gridfs_file(file_id: str) -> bytes:
         if callable(close):
             close()
     return b"".join(chunks)
+
+
+async def download_character_reference_asset(
+    profile: Dict[str, Any],
+    selected_asset: Dict[str, Any],
+) -> tuple[Dict[str, Any], bytes]:
+    """Use the preferred pose when readable, otherwise another image of this character."""
+    assets = profile.get("assets") if isinstance(profile, dict) else None
+    candidates = [selected_asset]
+    if isinstance(assets, list):
+        scene_assets = [
+            asset
+            for asset in assets
+            if isinstance(asset, dict)
+            and asset.get("image_file_id")
+            and asset.get("quality_tier") not in VIDEO_ASSET_QUALITY_TIERS
+        ]
+        scene_assets.sort(
+            key=lambda asset: (
+                asset.get("pose") != "default",
+                asset.get("quality_tier") != "premium_reference",
+            )
+        )
+        candidates.extend(scene_assets)
+
+    checked_ids = set()
+    failures = []
+    for asset in candidates:
+        file_id = str(asset.get("image_file_id") or "").strip()
+        if not file_id or file_id in checked_ids:
+            continue
+        checked_ids.add(file_id)
+        try:
+            object_id = coerce_object_id(file_id)
+            r2_record = (
+                await r2_media_index_collection.find_one({"_id": object_id})
+                if object_id is not None
+                else None
+            )
+            if r2_record:
+                size = int(r2_record.get("size", -1))
+                if size < 0 or size > 128 * 1024 * 1024:
+                    raise ValueError("Invalid R2 character image size")
+                content = await r2_storage.get(r2_record["key"], size)
+                if len(content) != size or hashlib.sha256(content).hexdigest() != r2_record.get("sha256"):
+                    raise ValueError("R2 character image integrity check failed")
+            else:
+                file_record = await media_files_files_collection.find_one(
+                    {"_id": object_id},
+                    {"length": 1, "metadata": 1},
+                ) if object_id is not None else None
+                file_metadata = (file_record or {}).get("metadata") or {}
+                if file_metadata.get("storage") == "r2":
+                    size = int((file_record or {}).get("length", -1))
+                    if size < 0 or size > 128 * 1024 * 1024:
+                        raise ValueError("Invalid legacy R2 character image size")
+                    content = await r2_storage.get(
+                        r2_storage.legacy_media_object_key(file_id),
+                        size,
+                    )
+                    expected_digest = (
+                        file_metadata.get("r2_sha256")
+                        or file_metadata.get("sha256")
+                    )
+                    if (
+                        len(content) != size
+                        or not expected_digest
+                        or hashlib.sha256(content).hexdigest() != expected_digest
+                    ):
+                        raise ValueError("Legacy R2 character image integrity check failed")
+                else:
+                    content = await download_gridfs_file(file_id)
+            if not content:
+                raise ValueError("Character reference image is empty")
+            if file_id != str(selected_asset.get("image_file_id") or ""):
+                logger.warning(
+                    "Using alternate scene image for character %s after preferred asset was unreadable.",
+                    profile.get("character_key"),
+                )
+            return asset, content
+        except Exception as exc:
+            failures.append(exc)
+            logger.warning(
+                "Character reference image is unreadable for %s; trying another asset: %s",
+                profile.get("character_key"),
+                exc,
+            )
+
+    raise HfMediaError(
+        "No readable character reference image is available. Check the character's saved images."
+    ) from (failures[-1] if failures else None)
 
 
 async def download_profile_motion_sheet(
@@ -1182,6 +1821,14 @@ async def generate_composite_scene(
     visual_context: Optional[Dict[str, Any]] = None,
     background_asset: Optional[Dict[str, Any]] = None,
     include_video: bool = True,
+    character_reference_bytes: Optional[bytes] = None,
+    secondary_reference_bytes: Optional[bytes] = None,
+    character_name: Optional[str] = None,
+    character_description: Optional[str] = None,
+    character_style_prompt: Optional[str] = None,
+    secondary_character_name: Optional[str] = None,
+    secondary_character_description: Optional[str] = None,
+    secondary_character_style_prompt: Optional[str] = None,
 ) -> Dict[str, Any]:
     image_file_id = selected_character_asset.get("image_file_id")
     if not image_file_id:
@@ -1199,21 +1846,100 @@ async def generate_composite_scene(
         if secondary_character_asset
         else None
     )
-    downloads = [
-        download_gridfs_file(str(image_file_id)),
-        asyncio.to_thread(background_asset["path"].read_bytes),
-    ]
-    if include_video:
-        downloads.append(asyncio.to_thread(background_asset["video_path"].read_bytes))
-    if secondary_image_file_id:
-        downloads.append(download_gridfs_file(str(secondary_image_file_id)))
+    use_cosmos_video = cosmos_selected()
+    use_flux3_scene = flux3_selected()
+    use_nvidia_background = flux_selected() and not use_flux3_scene
+    downloads = []
+    task_indexes = {}
+
+    def add_download(name: str, task: Any) -> None:
+        task_indexes[name] = len(downloads)
+        downloads.append(task)
+
+    if character_reference_bytes is None:
+        add_download("character", download_gridfs_file(str(image_file_id)))
+    if not use_nvidia_background:
+        add_download("background", asyncio.to_thread(background_asset["path"].read_bytes))
+    if include_video and not use_cosmos_video:
+        add_download("video_background", asyncio.to_thread(background_asset["video_path"].read_bytes))
+    if secondary_image_file_id and secondary_reference_bytes is None:
+        add_download("secondary", download_gridfs_file(str(secondary_image_file_id)))
     downloaded = await asyncio.gather(*downloads)
-    character_bytes, background_bytes = downloaded[:2]
-    video_background_bytes = downloaded[2] if include_video else None
-    secondary_index = 3 if include_video else 2
-    secondary_character_bytes = (
-        downloaded[secondary_index] if len(downloaded) > secondary_index else None
-    )
+    character_bytes = character_reference_bytes or downloaded[task_indexes["character"]]
+    if use_nvidia_background:
+        try:
+            flux_background = await generate_flux_background(
+                story_text=story_text,
+                genre=genre,
+                width=width,
+                height=height,
+                visual_context=visual_context,
+            )
+            background_bytes = flux_background["image_bytes"]
+            background_source = "nvidia-flux"
+        except HfMediaError as exc:
+            if "CONTENT_FILTERED" not in str(exc):
+                raise
+            logger.warning(
+                "NVIDIA FLUX filtered a story background; using the bundled scene background."
+            )
+            flux_background = None
+            background_bytes = await asyncio.to_thread(background_asset["path"].read_bytes)
+            background_source = "bundled_asset_content_filter_fallback"
+    else:
+        background_bytes = downloaded[task_indexes["background"]]
+        background_source = "bundled_asset"
+        flux_background = None
+    used_nvidia_background = flux_background is not None
+    video_background_bytes = None
+    if include_video and not use_cosmos_video:
+        video_background_bytes = downloaded[task_indexes["video_background"]]
+    secondary_character_bytes = secondary_reference_bytes
+    if secondary_image_file_id and secondary_character_bytes is None:
+        secondary_character_bytes = downloaded[task_indexes["secondary"]]
+    if use_flux3_scene:
+        try:
+            generated = await generate_flux3_scene(
+                story_text=story_text,
+                genre=genre,
+                width=width,
+                height=height,
+                character_name=character_name,
+                character_description=character_description,
+                character_style_prompt=character_style_prompt,
+                character_asset=selected_character_asset,
+                secondary_character_name=secondary_character_name,
+                secondary_character_description=secondary_character_description,
+                secondary_character_style_prompt=secondary_character_style_prompt,
+                secondary_character_asset=secondary_character_asset,
+                visual_context=visual_context,
+            )
+        except HfMediaError as exc:
+            if "CONTENT_FILTERED" not in str(exc):
+                raise
+            logger.warning(
+                "NVIDIA FLUX 3 filtered a story scene; using the bundled scene artwork."
+            )
+        else:
+            return {
+                "image_bytes": generated["image_bytes"],
+                "background_bytes": generated["image_bytes"],
+                "video_background_bytes": video_background_bytes,
+                "character_bytes": None,
+                "secondary_character_bytes": None,
+                "content_type": generated["content_type"],
+                "provider": "nvidia-build",
+                "model": generated["model"],
+                "inference_provider": "nvidia-build",
+                "attempted_providers": [],
+                "image_mode": "nvidia_flux3_integrated_scene",
+                "background_key": background_asset["key"],
+                "background_source": "nvidia-flux3-integrated-scene",
+                "video_background_source": background_asset["video_source"],
+                "video_background_filename": background_asset["video_path"].name,
+                "image_prompt": generated["prompt"],
+                "image_parameters": generated["parameters"],
+            }
     image_bytes = await asyncio.to_thread(
         compose_story_scene,
         background_bytes,
@@ -1231,15 +1957,27 @@ async def generate_composite_scene(
         "character_bytes": character_bytes,
         "secondary_character_bytes": secondary_character_bytes,
         "content_type": "image/png",
-        "provider": "local-composite",
-        "model": "storybook-asset-compositor-v1",
-        "inference_provider": "local",
+        "provider": "nvidia-build+local-composite" if used_nvidia_background else "local-composite",
+        "model": (
+            "black-forest-labs/FLUX.1-schnell+storybook-asset-compositor-v1"
+            if used_nvidia_background
+            else "storybook-asset-compositor-v1"
+        ),
+        "inference_provider": "nvidia-build" if used_nvidia_background else "local",
         "attempted_providers": [],
-        "image_mode": "local_composite",
+        "image_mode": (
+            "nvidia_flux_background_composite"
+            if used_nvidia_background
+            else "local_background_filter_fallback_composite"
+            if background_source == "bundled_asset_content_filter_fallback"
+            else "local_composite"
+        ),
         "background_key": background_asset["key"],
-        "background_source": "bundled_asset",
+        "background_source": background_source,
         "video_background_source": background_asset["video_source"],
         "video_background_filename": background_asset["video_path"].name,
+        "image_prompt": (flux_background or {}).get("prompt"),
+        "image_parameters": (flux_background or {}).get("parameters"),
     }
 
 
@@ -1261,9 +1999,70 @@ async def generate_background_only_scene(
     if not background_asset:
         raise FileNotFoundError(f"No local background is available for genre: {genre}")
 
-    background_bytes = await asyncio.to_thread(background_asset["path"].read_bytes)
+    if flux3_selected():
+        try:
+            flux3_scene = await generate_flux3_scene(
+                story_text=story_text,
+                genre=genre,
+                width=width,
+                height=height,
+                visual_context=visual_context,
+            )
+        except HfMediaError as exc:
+            if "CONTENT_FILTERED" not in str(exc):
+                raise
+            logger.warning(
+                "NVIDIA FLUX 3 filtered an environment scene; using the bundled background."
+            )
+            flux3_scene = None
+        if flux3_scene:
+            video_background_bytes = None
+            if include_video and not cosmos_selected():
+                video_background_bytes = await asyncio.to_thread(
+                    background_asset["video_path"].read_bytes
+                )
+            return {
+                "image_bytes": flux3_scene["image_bytes"],
+                "background_bytes": flux3_scene["image_bytes"],
+                "video_background_bytes": video_background_bytes,
+                "character_bytes": None,
+                "secondary_character_bytes": None,
+                "content_type": flux3_scene["content_type"],
+                "provider": "nvidia-build",
+                "model": flux3_scene["model"],
+                "inference_provider": "nvidia-build",
+                "attempted_providers": [],
+                "image_mode": "nvidia_flux3_integrated_scene",
+                "background_key": background_asset["key"],
+                "background_source": "nvidia-flux3-integrated-scene",
+                "video_background_source": background_asset["video_source"],
+                "video_background_filename": background_asset["video_path"].name,
+                "image_prompt": flux3_scene["prompt"],
+                "image_parameters": flux3_scene["parameters"],
+            }
+    if flux_selected() and not flux3_selected():
+        try:
+            flux_background = await generate_flux_background(
+                story_text=story_text,
+                genre=genre,
+                width=width,
+                height=height,
+                visual_context=visual_context,
+            )
+            background_bytes = flux_background["image_bytes"]
+        except HfMediaError as exc:
+            if "CONTENT_FILTERED" not in str(exc):
+                raise
+            logger.warning(
+                "NVIDIA FLUX filtered a background-only scene; using the bundled background."
+            )
+            flux_background = None
+            background_bytes = await asyncio.to_thread(background_asset["path"].read_bytes)
+    else:
+        flux_background = None
+        background_bytes = await asyncio.to_thread(background_asset["path"].read_bytes)
     video_background_bytes = None
-    if include_video:
+    if include_video and not cosmos_selected():
         video_background_bytes = await asyncio.to_thread(
             background_asset["video_path"].read_bytes
         )
@@ -1281,16 +2080,193 @@ async def generate_background_only_scene(
         "character_bytes": None,
         "secondary_character_bytes": None,
         "content_type": "image/png",
-        "provider": "local-background",
-        "model": "storybook-background-compositor-v1",
-        "inference_provider": "local",
+        "provider": "nvidia-build+local-background" if flux_background else "local-background",
+        "model": (
+            "black-forest-labs/FLUX.1-schnell+storybook-background-compositor-v1"
+            if flux_background
+            else "storybook-background-compositor-v1"
+        ),
+        "inference_provider": "nvidia-build" if flux_background else "local",
         "attempted_providers": [],
-        "image_mode": "local_background_only",
+        "image_mode": "nvidia_flux_background" if flux_background else "local_background_only",
         "background_key": background_asset["key"],
-        "background_source": "bundled_asset",
+        "background_source": "nvidia-flux" if flux_background else "bundled_asset",
         "video_background_source": background_asset["video_source"],
         "video_background_filename": background_asset["video_path"].name,
+        "image_prompt": (flux_background or {}).get("prompt"),
+        "image_parameters": (flux_background or {}).get("parameters"),
     }
+
+
+async def generate_and_store_integrated_media(*, story_text, story_id=None, step_number=None,
+                                              genre=None, age=None, character_key=None,
+                                              scene_contract=None, include_video=False, seed=None,
+                                              job_id=None, owner_user_id=None):
+    provider_status = integrated_media_configuration()
+    if not provider_status["configured"]:
+        raise HfMediaError(provider_status["configuration_error"])
+    base_url = (
+        (os.getenv("AI_API_BASE_URL") or os.getenv("STORY_API_BASE_URL") or "")
+        .strip()
+        .rstrip("/")
+    )
+    started = time.monotonic()
+    image_bytes = None
+    image_id = None
+    image_url = None
+    image_result = {}
+    story = None
+    if story_id:
+        story = await stories_collection.find_one(
+            {"_id": ObjectId(story_id)}, {"prompt": 1, "title": 1, "characters": 1, "scenes": 1}
+        )
+    if include_video and story_id and step_number:
+        scene = next((s for s in (story or {}).get("scenes", [])
+                      if s.get("step_number") == step_number), None)
+        if scene and scene.get("image_file_id"):
+            image_id = str(scene["image_file_id"])
+            image_url = scene.get("image_url") or build_media_file_url(image_id, "image")
+            index = await r2_media_index_collection.find_one({"_id": ObjectId(image_id)})
+            if index:
+                image_bytes = await r2_storage.get(index["key"], int(index["size"]))
+            elif scene.get("image_storage") == "r2":
+                image_bytes = await r2_storage.get(r2_storage.object_key(story_id, "image", image_id), 10_000_000)
+            else:
+                image_bytes = await download_gridfs_file(image_id)
+
+    async with httpx.AsyncClient(timeout=httpx.Timeout(900, connect=15), follow_redirects=False) as client:
+        if image_bytes is None:
+            profile = await character_profiles_collection.find_one({"character_key": character_key}) if character_key else None
+            context = {"character_key": character_key or "", "name": (profile or {}).get("name", ""),
+                       "description": (profile or {}).get("description", ""),
+                       "story_characters": (story or {}).get("characters") or {},
+                       "story_prompt": (story or {}).get("prompt") or (story or {}).get("title") or ""}
+            try:
+                response = await client.post(f"{base_url}/story/image", json={"story_text": story_text,
+                    "genre": genre or "판타지", "age": age or "어린이", "character_key": character_key or "",
+                    "character_context": context})
+                response.raise_for_status()
+                image_result = response.json()
+                image_bytes = base64.b64decode(image_result.get("image_b64", ""), validate=True)
+                if not image_bytes or len(image_bytes) > 10_000_000:
+                    raise ValueError("Invalid image payload")
+            except Exception as error:
+                status_code = getattr(getattr(error, "response", None), "status_code", None)
+                reason = f"HTTP {status_code}" if status_code else type(error).__name__
+                logger.exception(
+                    "Integrated illustration generation failed for job %s (host=%s).",
+                    job_id,
+                    urlsplit(base_url).hostname or "unknown",
+                )
+                raise HfMediaError(
+                    f"통합 서버 삽화 생성 실패 ({reason}). "
+                    "DB 서버의 AI_API_BASE_URL과 통합 서버 상태를 확인하세요."
+                ) from error
+            saved = await upload_generated_media_file(content=image_bytes, content_type="image/png", media_kind="image",
+                story_id=story_id, owner_user_id=owner_user_id, step_number=step_number, job_id=job_id,
+                provider=str(image_result.get("provider") or "integrated-server")[:100],
+                model=str(image_result.get("model") or "unknown")[:200])
+            image_id, image_url = saved["file_id"], saved["url"]
+
+        video_id = video_url = video_error = None
+        video_payload = {}
+        if include_video and cosmos_selected():
+            try:
+                video_payload = await generate_cosmos_video(
+                    image_bytes=image_bytes,
+                    prompt=story_text,
+                    num_frames=120,
+                    source_fps=24,
+                    seed=seed,
+                )
+                saved = await upload_generated_media_file(
+                    content=video_payload["video_bytes"],
+                    content_type=video_payload["content_type"],
+                    media_kind="video",
+                    story_id=story_id,
+                    owner_user_id=owner_user_id,
+                    step_number=step_number,
+                    job_id=job_id,
+                    provider=video_payload["provider"],
+                    model=video_payload["model"],
+                )
+                video_id, video_url = saved["file_id"], saved["url"]
+            except Exception as error:
+                logger.exception("NVIDIA scene video generation failed for job %s", job_id)
+                video_error = f"장면 영상 생성 실패: {error}"
+        if include_video and not cosmos_selected():
+            try:
+                video_base = os.getenv("VIDEO_API_BASE_URL", "").strip().rstrip("/")
+                if not video_base or urlsplit(video_base).scheme not in {"http", "https"}:
+                    raise ValueError("VIDEO_API_BASE_URL is not configured")
+                video_token = os.getenv("VIDEO_API_TOKEN", "").strip()
+                if not video_token:
+                    raise ValueError("VIDEO_API_TOKEN is not configured")
+                video_headers = {"X-Video-Token": video_token}
+                response = await client.post(f"{video_base}/story/video/jobs", headers=video_headers, timeout=30, json={
+                    "image_b64": base64.b64encode(image_bytes).decode("ascii"),
+                    "action": "Move naturally and gently, keep the eyes open without blinking, preserve the character and illustration."})
+                response.raise_for_status()
+                video_job_id = response.json().get("job_id", "")
+                if not isinstance(video_job_id, str) or not re.fullmatch(r"[0-9a-f]{32}", video_job_id):
+                    raise ValueError("Invalid video job ID")
+                deadline = time.monotonic() + 1860
+                transient_errors = 0
+                while time.monotonic() < deadline:
+                    await asyncio.sleep(3)
+                    try:
+                        response = await client.get(
+                            f"{video_base}/story/video/jobs/{video_job_id}",
+                            headers=video_headers, timeout=30,
+                        )
+                        response.raise_for_status()
+                        transient_errors = 0
+                    except httpx.TransportError:
+                        transient_errors += 1
+                        if transient_errors >= 5:
+                            raise
+                        continue
+                    job_result = response.json()
+                    if job_result.get("status") == "completed":
+                        video_payload = job_result.get("result") or {}
+                        break
+                    if job_result.get("status") == "failed":
+                        raise RuntimeError(job_result.get("error") or "Video generation failed")
+                    if job_result.get("status") not in {"queued", "running"}:
+                        raise ValueError("Invalid video job status")
+                else:
+                    raise TimeoutError("Video generation exceeded 31 minutes")
+                video = base64.b64decode(video_payload.get("video_b64", ""), validate=True)
+                if len(video) < 12 or len(video) > 30_000_000 or video[4:8] != b"ftyp":
+                    raise ValueError("Invalid video payload")
+                saved = await upload_generated_media_file(content=video, content_type="video/mp4", media_kind="video",
+                    story_id=story_id, owner_user_id=owner_user_id, step_number=step_number, job_id=job_id,
+                    provider=video_payload.get("provider", "ltxv-t4"), model=video_payload.get("model", "ltxv-2b-0.9.8"))
+                video_id, video_url = saved["file_id"], saved["url"]
+            except Exception as error:
+                logger.exception("Scene video generation failed for job %s", job_id)
+                video_error = f"장면 영상 생성 실패: {type(error).__name__}: {error}"
+
+    scene_saved = False
+    if story_id and step_number is not None:
+        scene_saved = await persist_scene_media(story_id=story_id, step_number=step_number,
+            scene_contract=scene_contract, image_url=image_url, image_file_id=image_id,
+            video_url=video_url, video_file_id=video_id, media_job_id=job_id,
+            media_status="partial" if video_error else "completed", media_error=video_error,
+            expected_media_job_id=job_id)
+    image_provider = str(image_result.get("provider") or "existing-image")[:100]
+    image_model = str(image_result.get("model") or "unknown")[:200]
+    metadata = {"image_model": image_model, "provider": image_provider,
+                "video_model": video_payload.get("model", "ltxv-2b-0.9.8") if video_url else None,
+                "video_provider": video_payload.get("provider", "ltxv-t4") if video_url else None,
+                "video_pipeline": ("cosmos3-nano-image-to-video" if cosmos_selected() else "ltxv-image-to-video") if include_video else None,
+                "video_status": "failed" if video_error else "completed" if video_url else "not_requested",
+                "video_error": video_error, "include_video_requested": include_video,
+                "elapsed_seconds": round(time.monotonic() - started, 2)}
+    result = {"job_id": job_id, "prompt_id": job_id, "provider": image_provider,
+              "image_file_id": image_id, "image_url": image_url, "video_file_id": video_id,
+              "video_url": video_url, "saved": scene_saved, "metadata": metadata}
+    return {**result, "result": result, "scene_saved": scene_saved}
 
 
 async def generate_and_store_backend_media(
@@ -1322,6 +2298,21 @@ async def generate_and_store_backend_media(
         source="explicit" if scene_contract else "derived",
     )
     if scene_contract is not None and not provided_contract["valid"]:
+        fallback_contract, _ = use_solo_scene_when_partner_unavailable(
+            provided_contract, {}
+        )
+        if fallback_contract["valid"]:
+            scene_contract = {
+                **scene_contract,
+                "action": fallback_contract["action"],
+                "requires_partner": False,
+            }
+            provided_contract = normalize_scene_contract(
+                scene_contract,
+                character_key=character_key,
+                source="explicit",
+            )
+    if scene_contract is not None and not provided_contract["valid"]:
         raise HfMediaError(
             "Scene contract contains unsupported values: "
             + ", ".join(provided_contract["validation_errors"])
@@ -1335,6 +2326,24 @@ async def generate_and_store_backend_media(
         )
     if not character_key and contract_character_key:
         character_key = contract_character_key
+    if (
+        os.getenv("STORY_MEDIA_BACKEND", "local").strip().lower() == "integrated"
+        and not flux_selected()
+    ):
+        return await generate_and_store_integrated_media(
+            story_text=story_text,
+            story_id=story_id,
+            step_number=step_number,
+            genre=genre,
+            age=age,
+            character_key=character_key,
+            scene_contract=scene_contract,
+            include_video=include_video,
+            seed=seed,
+            job_id=job_id,
+            owner_user_id=owner_user_id,
+        )
+
     story_cast = await load_story_cast(story_id)
     visual_context: Dict[str, Any] = {}
     try:
@@ -1433,7 +2442,7 @@ async def generate_and_store_backend_media(
         story_cast,
         story_cast_member,
         str(asset_motion_plan.get("action") or ""),
-        requires_partner=bool(asset_motion_plan.get("requires_partner")),
+        requires_partner=asset_motion_plan.get("requires_partner") or None,
     )
     secondary_character_profile = None
     secondary_character_asset = None
@@ -1483,6 +2492,23 @@ async def generate_and_store_backend_media(
             prefer_premium_reference=True,
         )
 
+    selected_character_reference_bytes = None
+    if selected_character_asset:
+        selected_character_asset, selected_character_reference_bytes = (
+            await download_character_reference_asset(
+                character_profile,
+                selected_character_asset,
+            )
+        )
+    secondary_character_reference_bytes = None
+    if secondary_character_asset and secondary_character_profile:
+        secondary_character_asset, secondary_character_reference_bytes = (
+            await download_character_reference_asset(
+                secondary_character_profile,
+                secondary_character_asset,
+            )
+        )
+
     resolved_scene_contract = resolve_scene_contract(
         story_text=story_text,
         visual_context=visual_context,
@@ -1497,6 +2523,10 @@ async def generate_and_store_backend_media(
         story_cast=story_cast,
         environment_only=environment_only,
     )
+    if not secondary_character_asset:
+        resolved_scene_contract, asset_motion_plan = use_solo_scene_when_partner_unavailable(
+            resolved_scene_contract, asset_motion_plan
+        )
     if not resolved_scene_contract["valid"]:
         raise HfMediaError(
             "Scene contract could not be resolved: "
@@ -1561,6 +2591,12 @@ async def generate_and_store_backend_media(
                 visual_context=visual_context,
                 background_asset=selected_background_asset,
                 include_video=include_video,
+                character_name=(character_profile or {}).get("name"),
+                character_description=(character_profile or {}).get("description"),
+                character_style_prompt=(character_profile or {}).get("style_prompt"),
+                secondary_character_name=(secondary_character_profile or {}).get("name"),
+                secondary_character_description=(secondary_character_profile or {}).get("description"),
+                secondary_character_style_prompt=(secondary_character_profile or {}).get("style_prompt"),
             )
         except Exception as exc:
             composite_error = str(exc)
@@ -1588,6 +2624,8 @@ async def generate_and_store_backend_media(
             generated = await generate_composite_scene(
                 selected_character_asset=selected_character_asset,
                 secondary_character_asset=secondary_character_asset,
+                character_reference_bytes=selected_character_reference_bytes,
+                secondary_reference_bytes=secondary_character_reference_bytes,
                 genre=genre,
                 story_text=story_text,
                 width=width,
@@ -1596,6 +2634,12 @@ async def generate_and_store_backend_media(
                 background_asset=selected_background_asset,
                 include_video=include_video,
             )
+        except HfMediaError:
+            logger.exception(
+                "Image provider failed during character-preserving composition for job %s.",
+                job_id,
+            )
+            raise
         except Exception as exc:
             composite_error = str(exc)
             logger.exception(
@@ -1610,99 +2654,9 @@ async def generate_and_store_backend_media(
             "Character-preserving image generation requires a selected scene asset."
         )
 
-    space_character_status = "disabled"
-    space_character_review = None
-    space_action = action_for_scene(story_text)
-    if space_character_enabled():
-        space_character_status = "not_applicable"
-        if (not environment_only and not include_video and not secondary_character_asset
-                and space_action and generated.get("character_bytes") and generated.get("background_bytes")):
-            try:
-                if os.getenv("HF_CHARACTER_SPACE_REVIEW_ENABLED", "").strip().lower() != "true":
-                    raise ValueError("Space visual review is not enabled")
-                candidate_character = await generate_space_character(
-                    generated["character_bytes"], space_action, seed if seed is not None else 42
-                )
-                space_character_review = await asyncio.to_thread(review_space_telescope, candidate_character)
-                if space_character_review["object_status"] != "one_detected":
-                    raise ValueError("The required object count could not be verified")
-                if os.getenv("HF_CHARACTER_SPACE_ALLOW_UNVERIFIED", "").strip().lower() != "true":
-                    space_character_status = "review_required"
-                    raise ValueError("Character identity has not been verified")
-                candidate_scene = await asyncio.to_thread(
-                    compose_story_scene, generated["background_bytes"], candidate_character,
-                    effect_tags=visual_context.get("effect_tags", []),
-                    prop_tags=visual_context.get("prop_tags", []), width=width, height=height,
-                )
-                if not inspect_generated_media(candidate_scene, content_type="image/png")["passed"]:
-                    raise ValueError("Space composite failed image quality checks")
-                generated["image_bytes"] = candidate_scene
-                generated["image_mode"] = "space_character_composite"
-                generated["inference_provider"] = "huggingface_space"
-                space_character_status = "generated_identity_unverified"
-            except Exception as exc:
-                logger.warning("Optional Space character generation failed for job %s (%s); using original image.", job_id, type(exc).__name__)
-                if space_character_status != "review_required":
-                    space_character_status = "fallback"
-
-    sdxl_scene_status = "disabled"
-    if sdxl_lora_enabled():
-        sdxl_scene_status = "not_applicable"
-        character_key = (character_profile or {}).get("character_key")
-        if (not environment_only and not include_video and not secondary_character_asset
-                and character_key in CHARACTER_TRIGGER_MAP):
-            if os.getenv("HF_SDXL_LORA_ALLOW_UNVERIFIED", "").strip().lower() != "true":
-                sdxl_scene_status = "identity_review_required"
-            else:
-                try:
-                    prompt = build_sdxl_scene_prompt(character_key, story_text, asset_motion_plan)
-                    candidate_scene = await generate_character_sdxl_lora(
-                        prompt, negative_prompt=build_sdxl_lora_negative_prompt(character_key),
-                        seed=seed if seed is not None else 42, output_mode="scene"
-                    )
-                    if not inspect_generated_media(candidate_scene, content_type="image/png")["passed"]:
-                        raise ValueError("SDXL scene failed image quality checks")
-                    generated["image_bytes"] = candidate_scene
-                    generated["content_type"] = "image/png"
-                    generated["image_mode"] = "sdxl_lora_scene"
-                    generated["inference_provider"] = "huggingface_space"
-                    generated["provider"] = "huggingface_space"
-                    generated["model"] = "sdxl_lora"
-                    generated["background_key"] = None
-                    generated["background_source"] = "sdxl_generated"
-                    sdxl_scene_status = "generated_identity_unverified"
-                except Exception as exc:
-                    logger.warning("Optional SDXL scene failed for job %s (%s); using original image.", job_id, type(exc).__name__)
-                    sdxl_scene_status = "fallback"
-
-    if (cloudflare_character_enabled() and not include_video and not environment_only
-            and not secondary_character_asset and generated.get("character_bytes")):
-        try:
-            direction_ref = await asyncio.to_thread(directional_reference, character_key, provided_contract)
-            if direction_ref:
-                view, ref_bytes = direction_ref
-                candidate_scene = await generate_cloudflare_scene(generated["character_bytes"], story_text, ref_bytes, view)
-            else:
-                candidate_scene = await generate_cloudflare_scene(generated["character_bytes"], story_text)
-            if not inspect_generated_media(candidate_scene, content_type="image/png")["passed"]:
-                raise ValueError("Cloudflare scene failed image quality checks")
-            generated.update({
-                "image_bytes": candidate_scene,
-                "content_type": "image/png",
-                "image_mode": "cloudflare_reference_scene",
-                "inference_provider": "cloudflare_workers_ai",
-                "provider": "cloudflare_workers_ai",
-                "model": "flux-2-klein-4b",
-                "background_key": None,
-                "background_source": "cloudflare_generated",
-            })
-        except Exception as exc:
-            logger.warning("Optional Cloudflare scene failed for job %s (%s); using original image.", job_id, type(exc).__name__)
-
     video_generated = None
     video_error = None
     video_task = None
-    use_space_video = include_video and video_space_enabled()
     character_motion_sheet_asset = None
     secondary_motion_sheet_asset = None
     character_target_journey_sheet_asset = None
@@ -1731,8 +2685,15 @@ async def generate_and_store_backend_media(
     character_climb_cycle_sheet_bytes = None
     action_fx_sheet_bytes = None
     motion_asset_load_names: list[str] = []
-    video_preparation_error = None
-    if include_video and not use_space_video:
+    if include_video and cosmos_selected():
+        video_task = lambda: generate_cosmos_video(
+            image_bytes=generated["image_bytes"],
+            prompt=story_text,
+            num_frames=num_frames,
+            source_fps=frame_rate or 24,
+            seed=seed,
+        )
+    if include_video and not cosmos_selected():
         planned_action = str(asset_motion_plan.get("action") or "")
         pace = str(asset_motion_plan.get("pace") or "walk")
         dedicated_cycle_action = (
@@ -1807,10 +2768,7 @@ async def generate_and_store_backend_media(
         if planned_action in {
             "journey", "jump", "magic", "battle", "rescue", "interaction",
         } and action_fx_path.is_file():
-            try:
-                action_fx_sheet_bytes = await asyncio.to_thread(action_fx_path.read_bytes)
-            except OSError:
-                logger.warning("Optional action effects could not be loaded for job %s.", job_id, exc_info=True)
+            action_fx_sheet_bytes = await asyncio.to_thread(action_fx_path.read_bytes)
         motion_jobs = []
 
         def add_motion_job(name: str, coroutine):
@@ -1844,16 +2802,10 @@ async def generate_and_store_backend_media(
             )
 
         motion_sheet_results = await asyncio.gather(
-            *(coroutine for _, coroutine in motion_jobs), return_exceptions=True
+            *(coroutine for _, coroutine in motion_jobs)
         )
+        motion_asset_load_names = [name for name, _ in motion_jobs]
         for (name, _), result in zip(motion_jobs, motion_sheet_results):
-            if isinstance(result, BaseException):
-                if not isinstance(result, Exception):
-                    raise result
-                logger.warning("Motion asset %s failed to load for job %s: %s", name, job_id, result)
-                video_preparation_error = "동영상 동작 에셋을 불러오지 못했습니다."
-                continue
-            motion_asset_load_names.append(name)
             asset, content = result
             if name == "generic":
                 character_motion_sheet_asset, character_motion_sheet_bytes = asset, content
@@ -1919,9 +2871,13 @@ async def generate_and_store_backend_media(
         motion_asset_version = version_match.group(1)[1:] if version_match else None
         video_task = lambda: generate_hf_fairytale_video(
             image_bytes=(
-                generated.get("video_background_bytes")
-                if environment_only
-                else generated["image_bytes"]
+                generated["image_bytes"]
+                if cosmos_selected()
+                else (
+                    generated.get("video_background_bytes")
+                    if environment_only
+                    else generated["image_bytes"]
+                )
             ) or generated["image_bytes"],
             story_text=story_text,
             genre=genre,
@@ -1979,9 +2935,6 @@ async def generate_and_store_backend_media(
                 "motion_focus": visual_context.get("motion_focus", "character"),
             },
         )
-        if video_preparation_error:
-            video_error = video_preparation_error
-            video_task = None
 
     identity_metadata = {
         key: value
@@ -1993,16 +2946,15 @@ async def generate_and_store_backend_media(
         }.items()
         if value
     }
-    generated_identity_unverified = generated.get("image_mode") in {"cloudflare_reference_scene", "sdxl_lora_scene"}
     image_quality_report = inspect_generated_media(
         generated["image_bytes"],
         content_type=generated["content_type"],
-        metadata=None if generated_identity_unverified else identity_metadata,
-        expected_character_key=None if generated_identity_unverified else (character_profile or {}).get("character_key"),
-        expected_asset_fingerprint=None if generated_identity_unverified else character_identity_context.get("asset_fingerprint"),
+        metadata=identity_metadata,
+        expected_character_key=(character_profile or {}).get("character_key"),
+        expected_asset_fingerprint=character_identity_context.get(
+            "asset_fingerprint"
+        ),
     )
-    if generated_identity_unverified:
-        image_quality_report["identity_verification"] = "not_verified"
     if not image_quality_report["passed"]:
         reasons = ", ".join(
             str(reason.get("code"))
@@ -2012,94 +2964,48 @@ async def generate_and_store_backend_media(
             f"Generated image failed the quality gate: {reasons or 'unknown_error'}"
         )
 
-    image_file = await existing_scene_image(story_id, step_number) if include_video else None
-    reused_scene_image = image_file is not None
-    if reused_scene_image:
-        image_quality_report["scope"] = "video_composite_not_saved_scene_image"
-    if image_file is None:
-        image_file = await upload_generated_media_file(
-            content=generated["image_bytes"],
-            content_type=generated["content_type"],
-            media_kind="image",
-            job_id=job_id,
-            story_id=story_id,
-            owner_user_id=owner_user_id,
-            step_number=step_number,
-            provider=generated["provider"],
-            model=generated["model"],
-            extra_metadata={
-                "character_key": (character_profile or {}).get("character_key"),
-                "asset_fingerprint": None if generated_identity_unverified else character_identity_context.get("asset_fingerprint"),
-                "asset_version": character_identity_context.get("asset_version"),
-                "quality_gate_passed": True,
-                "identity_verification": "not_verified" if generated_identity_unverified else "reference_asset",
-            },
-        )
+    image_file = await upload_generated_media_file(
+        content=generated["image_bytes"],
+        content_type=generated["content_type"],
+        media_kind="image",
+        job_id=job_id,
+        story_id=story_id,
+        owner_user_id=owner_user_id,
+        step_number=step_number,
+        provider=generated["provider"],
+        model=generated["model"],
+        extra_metadata={
+            "character_key": (character_profile or {}).get("character_key"),
+            "asset_fingerprint": character_identity_context.get(
+                "asset_fingerprint"
+            ),
+            "asset_version": character_identity_context.get("asset_version"),
+            "quality_gate_passed": True,
+        },
+    )
 
     video_quality_report = None
-    motion_asset_request = None
-    motion_asset_candidate = None
-    if video_task is not None or use_space_video:
+    if video_task is not None:
         try:
-            if use_space_video:
-                source_image = (
-                    await download_gridfs_file(image_file["file_id"])
-                    if reused_scene_image
-                    else generated["image_bytes"]
-                )
-                video_generated = await generate_space_video(source_image, story_text, seed)
-            else:
-                video_generated = await video_task()
-            motion_asset_request = None if use_space_video else missing_motion_asset_request(
-                character_key=(character_profile or {}).get("character_key"),
-                identity=character_identity_context,
-                motion_plan=asset_motion_plan,
-                parameters=video_generated.get("parameters"),
-                story_text=story_text,
+            video_generated = await video_task()
+            video_quality_report = inspect_generated_media(
+                video_generated["video_bytes"],
+                content_type=video_generated["content_type"],
+                metadata=identity_metadata,
+                expected_character_key=(character_profile or {}).get(
+                    "character_key"
+                ),
+                expected_asset_fingerprint=character_identity_context.get(
+                    "asset_fingerprint"
+                ),
+                thresholds=(
+                    {"min_motion_score": 0.0}
+                    if str(asset_motion_plan.get("action") or "")
+                    in {"idle", "sit", "stand"}
+                    else None
+                ),
             )
-            if motion_asset_request:
-                video_error = '선택한 캐릭터의 동작 에셋이 없어 영상 제작을 보류했습니다.'
-                video_generated = None
-                if candidate_generation_enabled():
-                    try:
-                        candidate_bytes, candidate_info = await generate_candidate(
-                            motion_asset_request,
-                            generated.get('character_bytes'),
-                            generate_hf_candidate,
-                        )
-                        candidate_file = await upload_generated_media_file(
-                            content=candidate_bytes,
-                            content_type='image/png',
-                            media_kind='image',
-                            job_id=job_id,
-                            story_id=story_id,
-                            owner_user_id=owner_user_id,
-                            step_number=step_number,
-                            provider='huggingface',
-                            model=os.getenv('MOTION_ASSET_IMAGE_MODEL', ''),
-                            extra_metadata={
-                                'candidate_type': 'motion_sheet',
-                                'character_key': motion_asset_request['character_key'],
-                                'review_required': True,
-                            },
-                        )
-                        motion_asset_candidate = {
-                            **candidate_info, 'file_id': candidate_file['file_id'],
-                            'url': candidate_file['url'],
-                        }
-                    except Exception:
-                        logger.exception('Motion asset candidate generation failed for job %s.', job_id)
-                        motion_asset_candidate = {'status': 'generation_failed'}
-            if video_generated is not None:
-                video_quality_report = inspect_generated_media(
-                    video_generated["video_bytes"],
-                    content_type=video_generated["content_type"],
-                    metadata=None if use_space_video else identity_metadata,
-                    expected_character_key=None if use_space_video else (character_profile or {}).get("character_key"),
-                    expected_asset_fingerprint=None if use_space_video else character_identity_context.get("asset_fingerprint"),
-                    thresholds=({"min_motion_score": 0.0} if str(asset_motion_plan.get("action") or "") in {"idle", "sit", "stand"} else None),
-                )
-            if video_quality_report is not None and not video_quality_report["passed"]:
+            if not video_quality_report["passed"]:
                 reasons = ", ".join(
                     str(reason.get("code"))
                     for reason in video_quality_report.get("reasons", [])
@@ -2133,9 +3039,10 @@ async def generate_and_store_backend_media(
             model=video_generated["model"],
             extra_metadata={
                 "character_key": (character_profile or {}).get("character_key"),
-                "asset_fingerprint": None if use_space_video else character_identity_context.get("asset_fingerprint"),
+                "asset_fingerprint": character_identity_context.get(
+                    "asset_fingerprint"
+                ),
                 "asset_version": character_identity_context.get("asset_version"),
-                "identity_verification": "not_verified" if use_space_video else "reference_asset",
                 "quality_gate_passed": bool(
                     video_quality_report and video_quality_report["passed"]
                 ),
@@ -2168,7 +3075,7 @@ async def generate_and_store_backend_media(
     if include_video:
         video_status = "completed" if video_url else "failed"
     metadata = {
-        "image_model": None if reused_scene_image else generated["model"],
+        "image_model": generated["model"],
         "character_key": (character_profile or {}).get("character_key"),
         "character_name": (character_profile or {}).get("name"),
         "story_cast_role": (story_cast_member or {}).get("role"),
@@ -2187,16 +3094,15 @@ async def generate_and_store_backend_media(
         "character_asset_version": character_identity_context.get(
             "asset_version"
         ),
-        "character_asset_fingerprint": None if generated_identity_unverified else character_identity_context.get("asset_fingerprint"),
-        "generated_character_identity_verification": "not_verified" if generated_identity_unverified else "reference_asset",
+        "character_asset_fingerprint": character_identity_context.get(
+            "asset_fingerprint"
+        ),
         "quality_gate": {
             "image": image_quality_report,
             "video": video_quality_report,
             "status": (
                 "passed"
                 if image_quality_report.get("passed")
-                and motion_asset_request is None
-                and not video_error
                 and (video_quality_report is None or video_quality_report.get("passed"))
                 else "partial"
             ),
@@ -2237,13 +3143,9 @@ async def generate_and_store_backend_media(
             if selected_character_asset
             else None
         ),
-        "image_provider": "existing_story_image" if reused_scene_image else generated.get("inference_provider"),
+        "image_provider": generated.get("inference_provider"),
         "image_provider_attempts": generated.get("attempted_providers", []),
-        "image_mode": "existing_story_image" if reused_scene_image else generated.get("image_mode", "hf_full_scene"),
-        "reused_scene_image": reused_scene_image,
-        "space_character_status": space_character_status,
-        "space_character_review": space_character_review,
-        "sdxl_scene_status": sdxl_scene_status,
+        "image_mode": generated.get("image_mode", "hf_full_scene"),
         "environment_only": environment_only,
         "background_key": generated.get("background_key"),
         "background_source": generated.get("background_source"),
@@ -2285,8 +3187,6 @@ async def generate_and_store_backend_media(
         "motion_assets_loaded": motion_asset_load_names,
         "video_background_loaded": bool(generated.get("video_background_bytes")),
         "video_error": video_error,
-        "motion_asset_request": motion_asset_request,
-        "motion_asset_candidate": motion_asset_candidate,
         "video_parameters": video_generated.get("parameters") if video_generated else None,
         "video_animation_mode": (
             video_generated.get("parameters", {}).get("animation_mode")
@@ -2471,6 +3371,11 @@ async def cached_media_files_exist(job, include_video):
         file_id = coerce_object_id(job.get(field))
         if file_id is None:
             return False
+        r2_record = await r2_media_index_collection.find_one({"_id": file_id})
+        if r2_record:
+            if not await r2_storage.exists(r2_record["key"]):
+                return False
+            continue
         files = await media_files_bucket.find({'_id': file_id}).to_list(length=1)
         if not files:
             return False
@@ -2500,8 +3405,38 @@ def build_media_job_cache_key(
     )
     return build_media_cache_key(
         request={
-            "story": {"id": story_id, "text": payload.story_text},
-            "scene": step_number,
+            "media_backend": os.getenv("STORY_MEDIA_BACKEND", "local").strip().lower(),
+            "image_provider": (
+                "nvidia-flux3-image-klein" if flux3_selected()
+                else "nvidia-flux-1-schnell" if flux_selected()
+                else "integrated" if os.getenv("STORY_MEDIA_BACKEND", "local").strip().lower() == "integrated"
+                else "local-or-huggingface"
+            ),
+            "video_provider": (
+                "nvidia-cosmos3-nano" if payload.include_video and cosmos_selected()
+                else "ltxv-t4" if payload.include_video and os.getenv("STORY_MEDIA_BACKEND", "local").strip().lower() == "integrated"
+                else "local-animation" if payload.include_video
+                else None
+            ),
+            **(
+                {"image_pipeline": "flux3-full-scene-prompt-v1"}
+                if flux3_selected()
+                else {"image_pipeline": "flux-schnell-background-character-composite-v1"}
+                if flux_selected()
+                else {"image_pipeline": "flux2-character-reference-v2"}
+                if os.getenv("STORY_MEDIA_BACKEND", "local").strip().lower() == "integrated"
+                else {}
+            ),
+            **(
+                {"video_pipeline": "cosmos3-nano-image-to-video-v1"}
+                if payload.include_video and cosmos_selected()
+                else {"video_pipeline": "ltxv-image-to-video-736-5s-v2"}
+                if payload.include_video and os.getenv("STORY_MEDIA_BACKEND", "local").strip().lower() == "integrated"
+                else {}
+            ),
+            "story_id": story_id,
+            "step_number": step_number,
+            "story_text": payload.story_text,
             "genre": payload.genre,
             "age": payload.age,
             "character_key": payload.character_key,
@@ -2524,32 +3459,11 @@ def media_job_request_matches(
     job: Dict[str, Any],
     payload: MediaGenerationWithStorySchema,
 ) -> bool:
-    expected = payload.model_dump(exclude={"story_id", "step_number"})
+    expected = payload.model_dump(exclude={"story_id", "step_number", "force_regenerate"})
     return all(
         _media_job_request_value(job, key) == value
         for key, value in expected.items()
     )
-
-
-def reusable_video_request_matches(job: Dict[str, Any], payload: MediaGenerationWithStorySchema) -> bool:
-    expected = payload.model_dump(exclude={"story_id", "step_number"}, exclude_none=True)
-    return all(_media_job_request_value(job, key) == value for key, value in expected.items())
-
-
-def video_reuse_environment() -> str:
-    settings = {key: value for key, value in os.environ.items()
-                if key.startswith("LOCAL_VIDEO_") or key in {"HF_VIDEO_SPACE_ENABLED", "HF_VIDEO_SPACE_ID"}}
-    return hashlib.sha256(json.dumps(settings, sort_keys=True).encode("utf-8")).hexdigest()
-
-
-async def media_render_revision(character_key: Optional[str]) -> str:
-    revision = await asyncio.to_thread(render_revision, Path(__file__).resolve().parent.parent)
-    if cloudflare_character_enabled():
-        revision += ":cloudflare-reference-v1"
-    if character_key:
-        profile = await character_profiles_collection.find_one({'character_key': character_key})
-        revision += hashlib.sha256(json.dumps(profile, sort_keys=True, default=str).encode('utf-8')).hexdigest()
-    return revision
 
 
 def build_media_job_document(
@@ -2636,92 +3550,6 @@ def build_media_job_document(
     return job
 
 
-async def reuse_matching_story_video(payload, *, story_id, step_number, owner_user_id, revision, cache_key):
-    contract = payload.scene_contract
-    if (not payload.include_video or not story_id or step_number is None or not payload.character_key
-            or contract is None or contract.participant_count != 1 or contract.requires_partner):
-        return None
-    current_image = await existing_scene_image(story_id, step_number)
-    if not current_image:
-        return None
-    candidates = await media_jobs_collection.find({
-        "owner_user_id": owner_user_id, "story_id": ObjectId(story_id),
-        "step_number": {"$ne": step_number}, "status": "completed",
-        "include_video": True, "character_key": payload.character_key,
-        "story_text": payload.story_text,
-    }).sort("created_at", -1).limit(30).to_list(length=30)
-    for candidate in candidates:
-        metadata = candidate.get("result_metadata") or {}
-        if (candidate.get("video_reuse_worker_revision") != revision
-                or not str(candidate.get("cache_key") or "").endswith(f":{revision}")
-                or candidate.get("video_reuse_environment") != video_reuse_environment()
-                or candidate.get("video_reuse_worker_environment") != video_reuse_environment()
-                or not reusable_video_request_matches(candidate, payload)
-                or metadata.get("video_status") != "completed"
-                or metadata.get("secondary_character_key")
-                or not await cached_media_files_exist(candidate, True)):
-            continue
-        source_result = candidate.get("result") or {}
-        video_id = serialize_object_id(candidate.get("video_file_id") or source_result.get("video_file_id"))
-        video_url = candidate.get("video_url") or source_result.get("video_url")
-        if not video_id or not video_url:
-            continue
-        now = datetime.utcnow()
-        new_job = build_media_job_document(payload, story_id=story_id, step_number=step_number,
-                                           owner_user_id=owner_user_id)
-        new_job.update({
-            "status": "running", "started_at": now, "updated_at": now,
-            "worker_id": MEDIA_GENERATION_WORKER_ID, "cache_key": cache_key,
-            "video_reuse_environment": video_reuse_environment(),
-        })
-        try:
-            inserted = await media_jobs_collection.insert_one(new_job)
-        except DuplicateKeyError:
-            return None
-        new_job["_id"] = inserted.inserted_id
-        new_id = str(inserted.inserted_id)
-        try:
-            marked = await persist_scene_media(story_id, step_number, media_job_id=new_id,
-                                                media_status="running", media_requested_video=True)
-            if not marked:
-                raise RuntimeError("Target scene no longer exists")
-            saved = await persist_scene_media(
-                story_id, step_number, image_url=current_image["url"],
-                image_file_id=current_image["file_id"], video_url=video_url, video_file_id=video_id,
-                media_job_id=new_id, media_status="completed", expected_media_job_id=new_id,
-            )
-            if not saved:
-                raise RuntimeError("Target scene media job was superseded")
-            updated_metadata = {**metadata, "video_reused": True,
-                                "reused_video_source_job_id": str(candidate["_id"]),
-                                "reused_scene_image": True, "image_model": None,
-                                "image_provider": "existing_story_image",
-                                "image_mode": "existing_story_image", "saved": True}
-            if isinstance(updated_metadata.get("quality_gate"), dict):
-                quality = dict(updated_metadata["quality_gate"])
-                quality["image"] = {"status": "existing_image_not_rechecked"}
-                updated_metadata["quality_gate"] = quality
-            result = {**source_result, "image_url": current_image["url"],
-                      "image_file_id": current_image["file_id"], "video_url": video_url,
-                      "video_file_id": video_id, "metadata": updated_metadata}
-            fields = {"status": "completed", "completed_at": datetime.utcnow(),
-                      "updated_at": datetime.utcnow(), "image_url": current_image["url"],
-                      "image_file_id": ObjectId(current_image["file_id"]),
-                      "video_url": video_url, "video_file_id": ObjectId(video_id),
-                      "video_reuse_worker_revision": revision,
-                      "video_reuse_worker_environment": video_reuse_environment(),
-                      "provider": candidate.get("provider"), "result_metadata": updated_metadata,
-                      "result": result, "scene_synced_at": datetime.utcnow()}
-            await media_jobs_collection.update_one({"_id": inserted.inserted_id},
-                                                   {"$set": fields, "$unset": {"active_key": ""}})
-            return serialize_media_job_document({**new_job, **fields})
-        except Exception:
-            await mark_media_job_failed(new_job, "Video reuse could not be completed.")
-            logger.exception("Video reuse failed for job %s", new_id)
-            return None
-    return None
-
-
 async def enqueue_media_job(
     payload: MediaGenerationWithStorySchema,
     *,
@@ -2736,7 +3564,10 @@ async def enqueue_media_job(
             story_id=story_id,
             step_number=step_number,
         )
-        revision = await media_render_revision(payload.character_key)
+        revision = await asyncio.to_thread(render_revision, Path(__file__).resolve().parent.parent)
+        if payload.character_key:
+            profile = await character_profiles_collection.find_one({'character_key': payload.character_key})
+            revision += hashlib.sha256(json.dumps(profile, sort_keys=True, default=str).encode('utf-8')).hexdigest()
         cache_key = f"{cache_key}:{revision}"
         active_key = build_active_media_job_key(
             owner_user_id,
@@ -2747,7 +3578,7 @@ async def enqueue_media_job(
             existing_job = await media_jobs_collection.find_one(
                 {
                     "active_key": active_key,
-                    "status": {"$in": ["pending", "pending_cloudflare", "running"]},
+                    "status": {"$in": ["pending", "running"]},
                 }
             )
             if existing_job:
@@ -2761,26 +3592,21 @@ async def enqueue_media_job(
                         story_id=story_id,
                         step_number=step_number,
                         media_job_id=serialize_object_id(existing_job.get("_id")),
-                        media_status=("pending" if existing_job.get("status") == "pending_cloudflare"
-                                      else str(existing_job.get("status") or "pending")),
-                        media_requested_video=payload.include_video,
+                        media_status=str(existing_job.get("status") or "pending"),
                     )
                 return serialize_media_job_document(existing_job)
 
-        cached_job = await media_jobs_collection.find_one(
-            {
-                "owner_user_id": owner_user_id,
-                "cache_key": cache_key,
-                "status": "completed",
-            }
-        )
-        if (cached_job and cloudflare_character_enabled() and not payload.include_video
-                and payload.character_key and cached_job.get("provider") != "cloudflare_workers_ai"):
+        if payload.force_regenerate and payload.include_video:
+            cache_key = f"{cache_key}:regenerate:{secrets.token_hex(16)}"
             cached_job = None
-        if (cached_job and payload.include_video
-                and (cached_job.get("video_reuse_worker_revision") != revision
-                     or cached_job.get("video_reuse_worker_environment") != video_reuse_environment())):
-            cached_job = None
+        else:
+            cached_job = await media_jobs_collection.find_one(
+                {
+                    "owner_user_id": owner_user_id,
+                    "cache_key": cache_key,
+                    "status": "completed",
+                }
+            )
         if cached_job and not await cached_media_files_exist(cached_job, payload.include_video):
             await media_jobs_collection.update_one(
                 {'_id': cached_job['_id'], 'status': 'completed'},
@@ -2788,18 +3614,12 @@ async def enqueue_media_job(
             )
             cached_job = None
         if cached_job:
-            if payload.include_video:
-                prior_image = await existing_scene_image(story_id, step_number)
-                if prior_image:
-                    cached_job = {**cached_job, "image_url": prior_image["url"],
-                                  "image_file_id": prior_image["file_id"]}
             if story_id is not None and step_number is not None:
                 await persist_scene_media(
                     story_id=story_id,
                     step_number=step_number,
                     media_job_id=serialize_object_id(cached_job.get("_id")),
                     media_status="completed",
-                    media_requested_video=payload.include_video,
                     image_url=cached_job.get("image_url"),
                     video_url=cached_job.get("video_url"),
                     image_file_id=serialize_object_id(cached_job.get("image_file_id")),
@@ -2807,17 +3627,10 @@ async def enqueue_media_job(
                 )
             return serialize_media_job_document(cached_job)
 
-        reused = await reuse_matching_story_video(
-            payload, story_id=story_id, step_number=step_number,
-            owner_user_id=owner_user_id, revision=revision, cache_key=cache_key,
-        )
-        if reused is not None:
-            return reused
-
         active_count = await media_jobs_collection.count_documents(
             {
                 "owner_user_id": owner_user_id,
-                "status": {"$in": ["pending", "pending_cloudflare", "running"]},
+                "status": {"$in": ["pending", "running"]},
             }
         )
         if active_count >= MEDIA_MAX_ACTIVE_JOBS_PER_USER:
@@ -2833,11 +3646,6 @@ async def enqueue_media_job(
             owner_user_id=owner_user_id,
         )
         job['cache_key'] = cache_key
-        if cloudflare_character_enabled() and not payload.include_video and payload.character_key:
-            job['status'] = 'pending_cloudflare'
-            job['required_image_provider'] = 'cloudflare_workers_ai'
-        if payload.include_video:
-            job['video_reuse_environment'] = video_reuse_environment()
         try:
             result = await media_jobs_collection.insert_one(job)
         except DuplicateKeyError:
@@ -2855,9 +3663,7 @@ async def enqueue_media_job(
                         story_id=story_id,
                         step_number=step_number,
                         media_job_id=serialize_object_id(existing_job.get("_id")),
-                        media_status=("pending" if existing_job.get("status") == "pending_cloudflare"
-                                      else str(existing_job.get("status") or "pending")),
-                        media_requested_video=payload.include_video,
+                        media_status=str(existing_job.get("status") or "pending"),
                     )
                 return serialize_media_job_document(existing_job)
             raise HTTPException(status_code=409, detail="Media job is already active.")
@@ -2873,7 +3679,6 @@ async def enqueue_media_job(
                 step_number=step_number,
                 media_job_id=job_id,
                 media_status="pending",
-                media_requested_video=payload.include_video,
             )
             if not scene_marked:
                 now = datetime.utcnow()
@@ -2897,7 +3702,7 @@ async def enqueue_media_job(
 async def claim_pending_media_job() -> Optional[Dict[str, Any]]:
     now = datetime.utcnow()
     return await media_jobs_collection.find_one_and_update(
-        {"status": {"$in": (["pending_cloudflare", "pending"] if cloudflare_character_enabled() else ["pending"])}},
+        {"status": "pending"},
         {
             "$set": {
                 "status": "running",
@@ -2914,18 +3719,9 @@ async def claim_pending_media_job() -> Optional[Dict[str, Any]]:
 
 async def reset_stale_running_media_jobs() -> int:
     cutoff = datetime.utcnow() - timedelta(seconds=MEDIA_JOB_STALE_SECONDS)
-    cloudflare_result = await media_jobs_collection.update_many(
-        {"status": "running", "required_image_provider": "cloudflare_workers_ai",
-         "$or": [{"updated_at": {"$lt": cutoff}},
-                 {"updated_at": None, "started_at": {"$lt": cutoff}}]},
-        {"$set": {"status": "pending_cloudflare", "updated_at": datetime.utcnow(),
-                  "error": "Requeued stale running media job."},
-         "$unset": {"worker_id": "", "started_at": ""}},
-    )
     result = await media_jobs_collection.update_many(
         {
             "status": "running",
-            "required_image_provider": {"$ne": "cloudflare_workers_ai"},
             "$or": [
                 {"updated_at": {"$lt": cutoff}},
                 {
@@ -2946,7 +3742,7 @@ async def reset_stale_running_media_jobs() -> int:
             },
         },
     )
-    return result.modified_count + cloudflare_result.modified_count
+    return result.modified_count
 
 
 async def mark_media_job_failed(job: Dict[str, Any], error_message: str) -> None:
@@ -2989,11 +3785,6 @@ async def complete_media_job_with_backend_provider(job: Dict[str, Any]) -> None:
     story_id = serialize_object_id(_media_job_request_value(job, "story_id"))
     step_number = _media_job_request_value(job, "step_number")
     include_video = bool(_media_job_request_value(job, "include_video", False))
-    worker_revision = None
-    worker_environment = None
-    if include_video:
-        worker_revision = await media_render_revision(_media_job_request_value(job, "character_key"))
-        worker_environment = video_reuse_environment()
     heartbeat_task = asyncio.create_task(heartbeat_media_job(job))
     try:
         generated = await generate_and_store_backend_media(
@@ -3051,8 +3842,6 @@ async def complete_media_job_with_backend_provider(job: Dict[str, Any]) -> None:
                 "provider": generated["provider"],
                 "result_metadata": generated["metadata"],
                 "result": generated["result"],
-                "video_reuse_worker_revision": worker_revision,
-                "video_reuse_worker_environment": worker_environment,
                 "scene_synced_at": now if generated["scene_saved"] or story_id is None else None,
             },
             "$unset": {"active_key": ""},
@@ -3090,6 +3879,391 @@ async def media_generation_worker_loop() -> None:
             await asyncio.sleep(MEDIA_GENERATION_WORKER_INTERVAL_SECONDS)
 
 
+def story_is_completed(story: Dict[str, Any]) -> bool:
+    return bool(
+        story.get("completed")
+        or story.get("status") == "completed"
+        or story.get("generation_status") == "completed"
+    )
+
+
+def scene_image_file_id(scene: Dict[str, Any]) -> str:
+    value = str(scene.get("image_file_id") or "").strip()
+    if ObjectId.is_valid(value):
+        return value
+    match = re.search(
+        r"/api/media/(?:images|files)/([0-9a-fA-F]{24})",
+        str(scene.get("image_url") or ""),
+    )
+    return match.group(1) if match else ""
+
+
+async def enqueue_story_journey_video(
+    story_id: str,
+    *,
+    manual_retry: bool = False,
+) -> Dict[str, Any]:
+    """Persist a durable montage job on the owning story document."""
+    if not ObjectId.is_valid(story_id):
+        return {"status": "unavailable", "error": "Invalid story ID."}
+    story = await stories_collection.find_one({"_id": ObjectId(story_id)})
+    if not story or not story_is_completed(story):
+        return {"status": "not_completed"}
+
+    scenes = sorted(story.get("scenes") or [], key=lambda item: item.get("step_number", 0))
+    image_ids = [scene_image_file_id(scene) for scene in scenes]
+    missing = not scenes or any(not file_id for file_id in image_ids)
+    now = datetime.utcnow()
+    current_status = str(story.get("assembled_video_status") or "")
+    if missing:
+        if current_status not in {"completed", "running"}:
+            waiting_fields = {
+                "assembled_video_status": "waiting_for_images",
+                "assembled_video_error": None,
+                "assembled_video_updated_at": now,
+            }
+            if manual_retry or current_status in {"failed", "waiting_for_images"}:
+                waiting_fields["assembled_video_attempts"] = 0
+            await stories_collection.update_one(
+                {"_id": story["_id"], "assembled_video_status": {"$ne": "running"}},
+                {"$set": waiting_fields},
+            )
+        return {"status": current_status if current_status in {"completed", "running"} else "waiting_for_images"}
+    if len(scenes) > 20:
+        message = "동화 삽화가 너무 많아 한 편의 영상으로 만들 수 없어요."
+        await stories_collection.update_one(
+            {"_id": story["_id"]},
+            {"$set": {
+                "assembled_video_status": "failed",
+                "assembled_video_error": message,
+                "assembled_video_updated_at": now,
+            }},
+        )
+        return {"status": "failed", "error": message}
+
+    fingerprint = hashlib.sha256(
+        ("illustration-dissolve-v1|" + "|".join(
+            f"{scene.get('step_number', index + 1)}:{file_id}"
+            for index, (scene, file_id) in enumerate(zip(scenes, image_ids))
+        )).encode("utf-8")
+    ).hexdigest()
+    if current_status == "completed" and story.get("assembled_video_fingerprint") == fingerprint:
+        return {"status": "completed", "video_url": story.get("assembled_video_url")}
+    if current_status in {"pending", "running"} and story.get("assembled_video_fingerprint") == fingerprint:
+        return {"status": current_status, "video_url": story.get("assembled_video_url")}
+    if (
+        current_status == "failed"
+        and story.get("assembled_video_fingerprint") == fingerprint
+        and int(story.get("assembled_video_attempts") or 0) >= JOURNEY_VIDEO_MAX_ATTEMPTS
+        and not manual_retry
+    ):
+        return {"status": "failed", "error": story.get("assembled_video_error")}
+
+    fields: Dict[str, Any] = {
+        "assembled_video_status": "pending",
+        "assembled_video_fingerprint": fingerprint,
+        "assembled_video_error": None,
+        "assembled_video_next_retry_at": now,
+        "assembled_video_updated_at": now,
+    }
+    if (
+        manual_retry
+        or current_status == "waiting_for_images"
+        or story.get("assembled_video_fingerprint") != fingerprint
+    ):
+        fields["assembled_video_attempts"] = 0
+    result = await stories_collection.update_one(
+        {
+            "_id": story["_id"],
+            "assembled_video_status": {"$ne": "running"},
+        },
+        {"$set": fields, "$unset": {"assembled_video_started_at": ""}},
+    )
+    if not result.matched_count:
+        latest = await stories_collection.find_one({"_id": story["_id"]})
+        return {"status": (latest or {}).get("assembled_video_status", "pending")}
+    return {"status": "pending", "fingerprint": fingerprint}
+
+
+async def load_story_media_owner_context(story_owner_id: str) -> tuple:
+    allowed_owner_ids = {str(story_owner_id or "").strip()}
+    user = None
+    if ObjectId.is_valid(story_owner_id):
+        user = await users_collection.find_one({"_id": ObjectId(story_owner_id)})
+    else:
+        user = await users_collection.find_one({"$or": [
+            {"id": story_owner_id},
+            {"social_id": story_owner_id},
+            {"kakao_id": story_owner_id},
+            {"account_id": story_owner_id},
+        ]})
+    if user:
+        allowed_owner_ids.update(str(value) for value in story_owner_ids(user))
+        canonical_owner_id = str(user["_id"])
+    else:
+        canonical_owner_id = str(story_owner_id or "")
+    allowed_owner_ids.discard("")
+    return allowed_owner_ids, canonical_owner_id
+
+
+async def load_story_image_bytes(
+    story_id: str,
+    allowed_owner_ids: set,
+    scene: Dict[str, Any],
+) -> bytes:
+    file_id = scene_image_file_id(scene)
+    object_id = coerce_object_id(file_id)
+    if object_id is None:
+        raise ValueError("Scene illustration has no stored media ID")
+
+    r2_record = await r2_media_index_collection.find_one({"_id": object_id})
+    if r2_record:
+        metadata = r2_record.get("metadata") or {}
+        linked_story_id = str(metadata.get("story_id") or "")
+        linked_owner_id = str(metadata.get("owner_user_id") or "")
+        if linked_story_id and linked_story_id != story_id:
+            raise ValueError("Illustration is linked to a different story")
+        if linked_owner_id and linked_owner_id not in allowed_owner_ids:
+            raise ValueError("Illustration belongs to a different user")
+        size = int(r2_record.get("size", -1))
+        if size <= 0 or size > JOURNEY_VIDEO_MAX_IMAGE_BYTES:
+            raise ValueError("Illustration exceeds the montage size limit")
+        content = await r2_storage.get(r2_record["key"], JOURNEY_VIDEO_MAX_IMAGE_BYTES)
+        if len(content) != size or hashlib.sha256(content).hexdigest() != r2_record.get("sha256"):
+            raise ValueError("Illustration integrity check failed")
+        return content
+
+    if scene.get("image_storage") == "r2" and r2_storage.enabled():
+        content = await r2_storage.get(
+            r2_storage.object_key(story_id, "image", file_id),
+            JOURNEY_VIDEO_MAX_IMAGE_BYTES,
+        )
+        if not content:
+            raise ValueError("Stored illustration is empty")
+        return content
+
+    grid_out = await media_files_bucket.open_download_stream(object_id)
+    try:
+        metadata = getattr(grid_out, "metadata", None) or {}
+        linked_story_id = str(metadata.get("story_id") or "")
+        linked_owner_id = str(metadata.get("owner_user_id") or "")
+        if linked_story_id and linked_story_id != story_id:
+            raise ValueError("Illustration is linked to a different story")
+        if linked_owner_id and linked_owner_id not in allowed_owner_ids:
+            raise ValueError("Illustration belongs to a different user")
+        if int(getattr(grid_out, "length", 0)) > JOURNEY_VIDEO_MAX_IMAGE_BYTES:
+            raise ValueError("Illustration exceeds the montage size limit")
+        content = await grid_out.read(JOURNEY_VIDEO_MAX_IMAGE_BYTES + 1)
+        if not content or len(content) > JOURNEY_VIDEO_MAX_IMAGE_BYTES:
+            raise ValueError("Invalid stored illustration size")
+        return content
+    finally:
+        close = getattr(grid_out, "close", None)
+        if callable(close):
+            close()
+
+
+async def remove_stored_media(file_id: str) -> None:
+    object_id = coerce_object_id(file_id)
+    if object_id is None:
+        return
+    record = await r2_media_index_collection.find_one({"_id": object_id})
+    if record:
+        await r2_storage.delete(record["key"])
+        await r2_media_index_collection.delete_one({"_id": object_id})
+        return
+    try:
+        await media_files_bucket.delete(object_id)
+    except NoFile:
+        pass
+
+
+async def claim_journey_video_job() -> Optional[Dict[str, Any]]:
+    now = datetime.utcnow()
+    return await stories_collection.find_one_and_update(
+        {
+            "assembled_video_status": "pending",
+            "assembled_video_attempts": {"$lt": JOURNEY_VIDEO_MAX_ATTEMPTS},
+            "$or": [
+                {"assembled_video_next_retry_at": {"$exists": False}},
+                {"assembled_video_next_retry_at": {"$lte": now}},
+            ],
+        },
+        {
+            "$set": {
+                "assembled_video_status": "running",
+                "assembled_video_started_at": now,
+                "assembled_video_updated_at": now,
+                "assembled_video_error": None,
+            },
+            "$inc": {"assembled_video_attempts": 1},
+        },
+        sort=[("assembled_video_next_retry_at", 1), ("created_at", 1)],
+        return_document=ReturnDocument.AFTER,
+    )
+
+
+async def run_journey_video_job(story: Dict[str, Any]) -> None:
+    story_id = str(story["_id"])
+    fingerprint = str(story.get("assembled_video_fingerprint") or "")
+    previous_video_file_id = str(story.get("assembled_video_file_id") or "")
+    previous_video_storage = str(story.get("assembled_video_storage") or "")
+    scenes = sorted(story.get("scenes") or [], key=lambda item: item.get("step_number", 0))
+    story_owner_id = str(story.get("user_id") or "")
+    allowed_owner_ids = {story_owner_id}
+    owner_id = story_owner_id
+    images = []
+    try:
+        allowed_owner_ids, owner_id = await load_story_media_owner_context(story_owner_id)
+        total_image_bytes = 0
+        for scene in scenes:
+            image = await load_story_image_bytes(story_id, allowed_owner_ids, scene)
+            total_image_bytes += len(image)
+            if total_image_bytes > JOURNEY_VIDEO_MAX_TOTAL_IMAGE_BYTES:
+                raise ValueError("Story illustrations exceed the video server input limit")
+            images.append(image)
+        provider_status = integrated_media_configuration()
+        if not provider_status.get("configured"):
+            raise RuntimeError(provider_status.get("configuration_error") or "통합 영상 서버 주소가 설정되지 않았어요.")
+        base_url = (
+            (os.getenv("AI_API_BASE_URL") or os.getenv("STORY_API_BASE_URL") or "")
+            .strip()
+            .rstrip("/")
+        )
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(330, connect=15),
+            follow_redirects=False,
+        ) as client:
+            response = await client.post(
+                f"{base_url}/story/video/assemble",
+                json={"images_b64": [base64.b64encode(image).decode("ascii") for image in images]},
+            )
+            response.raise_for_status()
+        payload = response.json()
+        if payload.get("content_type") != "video/mp4":
+            raise ValueError("Integrated video server returned an unexpected content type")
+        encoded_video = payload.get("video_b64")
+        if not isinstance(encoded_video, str) or not encoded_video or len(encoded_video) > 40_000_000:
+            raise ValueError("Integrated video server returned an invalid video payload")
+        video = base64.b64decode(encoded_video, validate=True)
+        if len(video) < 12 or len(video) > JOURNEY_VIDEO_MAX_OUTPUT_BYTES or video[4:8] != b"ftyp":
+            raise ValueError("Integrated video server returned an invalid or oversized MP4")
+
+        saved = await upload_generated_media_file(
+            content=video,
+            content_type="video/mp4",
+            media_kind="video",
+            story_id=story_id,
+            owner_user_id=owner_id,
+            provider=str(payload.get("provider") or "integrated-story-assembly"),
+            model=str(payload.get("model") or "imageio+ffmpeg"),
+            extra_metadata={"assembled_story_video": True, "fingerprint": fingerprint},
+        )
+        file_id = saved["file_id"]
+        url = f"/api/stories/{story_id}/journey-video?v={file_id}"
+        result = await stories_collection.update_one(
+            {
+                "_id": story["_id"],
+                "assembled_video_status": "running",
+                "assembled_video_fingerprint": fingerprint,
+            },
+            {
+                "$set": {
+                    "assembled_video_file_id": file_id,
+                    "assembled_video_url": url,
+                    "assembled_video_storage": "indexed",
+                    "assembled_video_status": "completed",
+                    "assembled_video_error": None,
+                    "assembled_video_completed_at": datetime.utcnow(),
+                    "assembled_video_updated_at": datetime.utcnow(),
+                },
+                "$unset": {"assembled_video_started_at": "", "assembled_video_next_retry_at": ""},
+            },
+        )
+        if not result.matched_count:
+            await remove_stored_media(file_id)
+            logger.info("Discarded stale assembled video for story %s", story_id)
+        elif (
+            previous_video_file_id
+            and previous_video_file_id != file_id
+            and previous_video_storage in {"indexed", "gridfs"}
+        ):
+            try:
+                await remove_stored_media(previous_video_file_id)
+            except Exception:
+                logger.exception("Could not remove replaced assembled video for story %s", story_id)
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        attempts = int(story.get("assembled_video_attempts") or 1)
+        retry = attempts < JOURNEY_VIDEO_MAX_ATTEMPTS
+        delay_seconds = min(120, 15 * (2 ** max(0, attempts - 1)))
+        message = "영상 합성에 실패했어요. 자동으로 다시 시도하고 있어요." if retry else "영상 합성에 실패했어요. 서재에서 다시 시도해 주세요."
+        logger.exception("Journey video job failed for story %s (%s)", story_id, type(error).__name__)
+        await stories_collection.update_one(
+            {
+                "_id": story["_id"],
+                "assembled_video_status": "running",
+                "assembled_video_fingerprint": fingerprint,
+            },
+            {
+                "$set": {
+                    "assembled_video_status": "pending" if retry else "failed",
+                    "assembled_video_error": message,
+                    "assembled_video_next_retry_at": datetime.utcnow() + timedelta(seconds=delay_seconds) if retry else None,
+                    "assembled_video_updated_at": datetime.utcnow(),
+                },
+                "$unset": {"assembled_video_started_at": ""},
+            },
+        )
+
+
+async def journey_video_worker_loop() -> None:
+    last_stale_check = 0.0
+    while True:
+        try:
+            now_tick = time.monotonic()
+            if now_tick - last_stale_check >= 60:
+                stale_before = datetime.utcnow() - timedelta(seconds=JOURNEY_VIDEO_STALE_SECONDS)
+                await stories_collection.update_many(
+                    {
+                        "assembled_video_status": "running",
+                        "assembled_video_started_at": {"$lt": stale_before},
+                        "assembled_video_attempts": {"$lt": JOURNEY_VIDEO_MAX_ATTEMPTS},
+                    },
+                    {"$set": {
+                        "assembled_video_status": "pending",
+                        "assembled_video_next_retry_at": datetime.utcnow(),
+                        "assembled_video_error": "서버가 재시작되어 영상을 다시 만들고 있어요.",
+                        "assembled_video_updated_at": datetime.utcnow(),
+                    }, "$unset": {"assembled_video_started_at": ""}},
+                )
+                await stories_collection.update_many(
+                    {
+                        "assembled_video_status": "running",
+                        "assembled_video_started_at": {"$lt": stale_before},
+                        "assembled_video_attempts": {"$gte": JOURNEY_VIDEO_MAX_ATTEMPTS},
+                    },
+                    {"$set": {
+                        "assembled_video_status": "failed",
+                        "assembled_video_error": "영상 합성이 중단됐어요. 서재에서 다시 시도해 주세요.",
+                        "assembled_video_updated_at": datetime.utcnow(),
+                    }, "$unset": {"assembled_video_started_at": ""}},
+                )
+                last_stale_check = now_tick
+
+            job = await claim_journey_video_job()
+            if job is None:
+                await asyncio.sleep(JOURNEY_VIDEO_WORKER_INTERVAL_SECONDS)
+                continue
+            await run_journey_video_job(job)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Journey video worker loop failed")
+            await asyncio.sleep(JOURNEY_VIDEO_WORKER_INTERVAL_SECONDS)
+
+
 async def sync_story_scene_for_job(job: Dict[str, Any]) -> Dict[str, Any]:
     if job.get("status") not in {"completed", "partial"}:
         return job
@@ -3099,12 +4273,6 @@ async def sync_story_scene_for_job(job: Dict[str, Any]) -> Dict[str, Any]:
     video_url = media_result.get("video_url")
     image_file_id = media_result.get("image_file_id")
     video_file_id = media_result.get("video_file_id")
-    if bool(_media_job_request_value(job, "include_video", False)):
-        prior_image = await existing_scene_image(
-            serialize_object_id(job.get("story_id")), job.get("step_number")
-        )
-        if prior_image:
-            image_url, image_file_id = prior_image["url"], prior_image["file_id"]
     update_fields: Dict[str, Any] = {}
 
     if image_url and job.get("image_url") != image_url:
@@ -3193,8 +4361,14 @@ async def media_job_sync_loop() -> None:
 
 @app.on_event("startup")
 async def startup_event():
-    global media_job_sync_task, media_generation_worker_task
+    global media_job_sync_task, media_generation_worker_task, journey_video_worker_task
     await init_database()
+    provider_status = media_provider_readiness()
+    if not provider_status["configured"]:
+        logger.error(
+            "Media image generation is not configured: %s",
+            provider_status["configuration_error"],
+        )
     try:
         seeded_characters = await seed_default_character_profiles()
         logger.info("Seeded %s default character profiles.", seeded_characters)
@@ -3209,14 +4383,17 @@ async def startup_event():
         media_job_sync_task = asyncio.create_task(media_job_sync_loop())
     if media_generation_worker_task is None or media_generation_worker_task.done():
         media_generation_worker_task = asyncio.create_task(media_generation_worker_loop())
+    if journey_video_worker_task is None or journey_video_worker_task.done():
+        journey_video_worker_task = asyncio.create_task(journey_video_worker_loop())
 
 
 @app.on_event("shutdown")
 async def shutdown_event():
-    global media_job_sync_task, media_generation_worker_task
+    global media_job_sync_task, media_generation_worker_task, journey_video_worker_task
     tasks = [
         media_job_sync_task,
         media_generation_worker_task,
+        journey_video_worker_task,
         *list(notice_email_tasks),
     ]
     for task in tasks:
@@ -3229,6 +4406,7 @@ async def shutdown_event():
             pass
     media_job_sync_task = None
     media_generation_worker_task = None
+    journey_video_worker_task = None
     notice_email_tasks.clear()
 
 
@@ -3271,6 +4449,7 @@ async def soft_delete_user_account(
     vocabulary_result = await vocabularies_collection.delete_many(
         {"user_id": user_id_filter(user_id)}
     )
+    await voice_samples_collection.delete_many({"owner_id": user["_id"]})
 
     anonymized_posts = 0
     anonymized_comment_threads = 0
@@ -3318,7 +4497,7 @@ async def soft_delete_user_account(
 
     await users_collection.update_one(
         {"_id": user["_id"]},
-        {"$set": anonymized_fields},
+        {"$set": anonymized_fields, "$unset": {"voice_sample": "", "voice_sample_name": "", "selected_voice_sample_id": ""}},
     )
     return {
         "user_id": user_id,
@@ -3398,6 +4577,8 @@ def serialize_notice(notice: dict, *, include_delivery_error: bool = False) -> D
     }
     if include_delivery_error:
         result["email_delivery_error"] = notice.get("email_delivery_error")
+        result["target"] = notice.get("target", "all")
+        result["target_user_ids"] = notice.get("target_user_ids", [])
     return result
 
 
@@ -3411,18 +4592,21 @@ async def deliver_notice_emails(notice_id: ObjectId) -> None:
             {
                 "$set": {
                     "email_delivery_status": "failed",
-                    "email_delivery_error": "SMTP_HOST와 SMTP_FROM이 설정되지 않았습니다.",
+                    "email_delivery_error": "SMTP_HOST와 SMTP_FROM_EMAIL 설정이 필요합니다.",
                     "updated_at": datetime.utcnow(),
                 }
             },
         )
         return
 
-    recipients = await users_collection.find(
-        {
+    recipient_filter = {
             "account_status": {"$ne": "deleted"},
             "email": {"$type": "string", "$ne": ""},
-        },
+        }
+    if notice.get("target", "all") == "users":
+        recipient_filter["account_id"] = {"$in": notice.get("target_user_ids") or []}
+    recipients = await users_collection.find(
+        recipient_filter,
         {"email": 1},
     ).to_list(length=5000)
     recipient_emails = sorted(
@@ -3450,8 +4634,10 @@ async def deliver_notice_emails(notice_id: ObjectId) -> None:
     sent_count = 0
     failed_count = 0
     errors = []
-    subject = f"[동화 AI] {notice.get('title', '공지사항')}"
+    title = str(notice.get("title") or "공지사항")
+    subject = f"[동화 AI] {title}"
     body = str(notice.get("content", "")).strip()
+    html_body = render_notice_email_html(title, body)
     for recipient in recipient_emails:
         try:
             await asyncio.to_thread(
@@ -3459,6 +4645,7 @@ async def deliver_notice_emails(notice_id: ObjectId) -> None:
                 recipient=recipient,
                 subject=subject,
                 body=body,
+                html_body=html_body,
             )
             sent_count += 1
         except Exception as exc:
@@ -3667,6 +4854,106 @@ async def root():
     return {"message": "동화 생성 API 서버가 정상적으로 실행 중입니다."}
 
 
+@app.get("/api/llm/readiness")
+async def nvidia_llm_status():
+    """Expose provider/model readiness without ever returning credentials."""
+    return nvidia_llm_readiness()
+
+
+@app.post("/api/llm/story/start")
+async def nvidia_story_start(payload: Dict[str, Any], request: Request):
+    authenticated_user_id(request)
+    try:
+        return await nvidia_generate_story_start(payload)
+    except NvidiaLlmError as exc:
+        logger.exception("NVIDIA story start failed")
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@app.post("/api/llm/story/continue")
+async def nvidia_story_continue(payload: Dict[str, Any], request: Request):
+    authenticated_user_id(request)
+    try:
+        return await nvidia_generate_story_continue(payload)
+    except NvidiaLlmError as exc:
+        logger.exception("NVIDIA story continuation failed")
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@app.post("/api/llm/psych")
+async def nvidia_story_psych(payload: Dict[str, Any], request: Request):
+    authenticated_user_id(request)
+    try:
+        return await nvidia_explain_story_choices(payload)
+    except NvidiaLlmError as exc:
+        logger.exception("NVIDIA story explanation failed")
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@app.post("/api/llm/word-meaning")
+async def nvidia_word_meaning(payload: Dict[str, Any], request: Request):
+    authenticated_user_id(request)
+    try:
+        definition = await nvidia_explain_word(payload)
+        return {"definition": definition}
+    except NvidiaLlmError as exc:
+        logger.exception("NVIDIA word explanation failed")
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@app.post("/api/llm/characters")
+async def nvidia_story_characters(payload: Dict[str, Any], request: Request):
+    authenticated_user_id(request)
+    try:
+        return await nvidia_discover_characters(payload)
+    except NvidiaLlmError as exc:
+        logger.exception("NVIDIA character discovery failed")
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@app.post("/api/llm/character-chat")
+async def nvidia_character_chat(payload: Dict[str, Any], request: Request):
+    user_id = authenticated_user_id(request)
+    try:
+        result = await nvidia_chat_with_character(payload)
+        story_id = str(payload.get("story_id") or "").strip()
+        character = payload.get("character") if isinstance(payload.get("character"), dict) else {}
+        character_name = str(character.get("name") or "이야기 친구").strip()[:80]
+        history = []
+        user_message = str(payload.get("user_message") or "").strip()
+        if user_message:
+            history.append({
+                "story_id": story_id or None,
+                "user_id": user_id,
+                "character_name": character_name,
+                "role": "user",
+                "content": user_message[:2000],
+                "created_at": datetime.utcnow(),
+                "source": "character_chat",
+            })
+        history.append({
+            "story_id": story_id or None,
+            "user_id": user_id,
+            "character_name": character_name,
+            "role": "character",
+            "content": result["reply"][:2000],
+            "created_at": datetime.utcnow(),
+            "source": "character_chat",
+        })
+        if history:
+            try:
+                await messages_collection.insert_many(history)
+            except Exception as exc:
+                logger.warning(
+                    "Character chat history save failed (error=%s).",
+                    type(exc).__name__,
+                )
+        return result
+    except NvidiaLlmError as exc:
+        logger.exception("NVIDIA character chat failed")
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
 @app.post("/api/auth/email-verifications/send")
 async def send_email_verification(payload: EmailVerificationSendSchema):
     email = normalize_email(payload.email)
@@ -3703,6 +4990,9 @@ async def send_email_verification(payload: EmailVerificationSendSchema):
                 body=(
                     f"인증번호는 {code}입니다.\n"
                     f"{EMAIL_VERIFICATION_TTL_MINUTES}분 안에 입력해 주세요."
+                ),
+                html_body=render_email_verification_html(
+                    code, EMAIL_VERIFICATION_TTL_MINUTES
                 ),
             )
         except Exception as exc:
@@ -3766,12 +5056,191 @@ async def verify_email_code(payload: EmailVerificationVerifySchema):
     }
 
 
+PASSWORD_RESET_TTL_MINUTES = 10
+PASSWORD_RESET_RESEND_SECONDS = 60
+PASSWORD_RESET_MAX_ATTEMPTS = 5
+
+
+def _password_reset_digest(value: str) -> str:
+    pepper = os.getenv("EMAIL_VERIFICATION_PEPPER", "").strip()
+    if not pepper:
+        raise HTTPException(
+            status_code=503,
+            detail="이메일 인증 보안 설정이 준비되지 않았습니다.",
+        )
+    return hmac.new(
+        pepper.encode("utf-8"),
+        value.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def _password_reset_key(account_id: str, email: str) -> str:
+    return _password_reset_digest(f"password-reset-key:{account_id.strip()}:{email}")
+
+
+@app.post("/api/auth/password-reset/request")
+async def request_password_reset(payload: PasswordResetRequestSchema):
+    account_id = payload.account_id.strip()
+    email = normalize_email(payload.email)
+    if not account_id or not email:
+        raise HTTPException(status_code=400, detail="아이디와 이메일을 확인해 주세요.")
+    if not smtp_is_configured():
+        raise HTTPException(status_code=503, detail="이메일 발송 설정이 준비되지 않았습니다.")
+
+    now = datetime.utcnow()
+    key = _password_reset_key(account_id, email)
+    existing = await password_resets_collection.find_one({"key": key})
+    last_sent_at = (existing or {}).get("last_sent_at")
+    if isinstance(last_sent_at, datetime):
+        wait_seconds = PASSWORD_RESET_RESEND_SECONDS - int((now - last_sent_at).total_seconds())
+        if wait_seconds > 0:
+            raise HTTPException(
+                status_code=429,
+                detail=f"인증번호는 {wait_seconds}초 뒤에 다시 요청할 수 있어요.",
+            )
+
+    user = await users_collection.find_one({"account_id": account_id})
+    is_valid_account = bool(
+        user
+        and str(user.get("provider", "local")).lower() == "local"
+        and safe_normalize_email(user.get("email")) == email
+        and user.get("password")
+    )
+    code = f"{secrets.randbelow(1_000_000):06d}"
+    record = {
+        "key": key,
+        "account_id": account_id,
+        "email": email,
+        "valid_account": is_valid_account,
+        "code_hash": _password_reset_digest(f"password-reset-code:{key}:{code}")
+        if is_valid_account
+        else None,
+        "token_hash": None,
+        "attempts": 0,
+        "created_at": now,
+        "last_sent_at": now,
+        "verified_at": None,
+        "expires_at": now + timedelta(minutes=PASSWORD_RESET_TTL_MINUTES),
+    }
+    await password_resets_collection.update_one(
+        {"key": key}, {"$set": record}, upsert=True
+    )
+
+    if is_valid_account:
+        try:
+            await asyncio.to_thread(
+                send_smtp_message,
+                recipient=email,
+                subject="[동화 AI] 비밀번호 재설정 인증번호",
+                body=(
+                    f"비밀번호 재설정 인증번호는 {code}입니다.\n"
+                    f"{PASSWORD_RESET_TTL_MINUTES}분 안에 입력해 주세요.\n"
+                    "본인이 요청하지 않았다면 이 메일을 무시해 주세요."
+                ),
+            )
+        except Exception:
+            await password_resets_collection.delete_one({"key": key})
+            logger.exception("Password reset email delivery failed")
+            # Keep the response identical for matching and non-matching accounts.
+
+    return {
+        "message": "가입 정보가 일치하면 인증번호를 이메일로 보냈습니다.",
+        "expires_in_seconds": PASSWORD_RESET_TTL_MINUTES * 60,
+    }
+
+
+@app.post("/api/auth/password-reset/verify")
+async def verify_password_reset_code(payload: PasswordResetVerifySchema):
+    account_id = payload.account_id.strip()
+    email = normalize_email(payload.email)
+    code = payload.code.strip()
+    if not code.isdigit():
+        raise HTTPException(status_code=400, detail="6자리 인증번호를 입력해 주세요.")
+
+    key = _password_reset_key(account_id, email)
+    record = await password_resets_collection.find_one({"key": key})
+    now = datetime.utcnow()
+    expires_at = (record or {}).get("expires_at")
+    if (
+        not record
+        or not record.get("valid_account")
+        or not record.get("code_hash")
+        or not isinstance(expires_at, datetime)
+        or expires_at <= now
+    ):
+        raise HTTPException(status_code=400, detail="인증번호가 만료되었거나 일치하지 않습니다.")
+    if int(record.get("attempts", 0) or 0) >= PASSWORD_RESET_MAX_ATTEMPTS:
+        raise HTTPException(status_code=429, detail="인증번호 입력 횟수를 초과했습니다.")
+
+    expected_hash = _password_reset_digest(f"password-reset-code:{key}:{code}")
+    if not hmac.compare_digest(str(record["code_hash"]), expected_hash):
+        await password_resets_collection.update_one(
+            {"_id": record["_id"]}, {"$inc": {"attempts": 1}}
+        )
+        raise HTTPException(status_code=400, detail="인증번호가 만료되었거나 일치하지 않습니다.")
+
+    reset_token = secrets.token_urlsafe(32)
+    await password_resets_collection.update_one(
+        {"_id": record["_id"]},
+        {
+            "$set": {
+                "code_hash": None,
+                "verified_at": now,
+                "token_hash": _password_reset_digest(f"password-reset-token:{reset_token}"),
+                "expires_at": now + timedelta(minutes=PASSWORD_RESET_TTL_MINUTES),
+            }
+        },
+    )
+    return {"reset_token": reset_token, "message": "이메일 인증이 완료되었습니다."}
+
+
+@app.post("/api/auth/password-reset/confirm")
+async def confirm_password_reset(payload: PasswordResetConfirmSchema):
+    password = payload.new_password
+    strong_password = (
+        9 <= len(password) <= 16
+        and re.search(r"[A-Za-z]", password)
+        and re.search(r"\d", password)
+        and re.search(r"[!@#$%^&*(),.?\":{}|<>]", password)
+    )
+    if not strong_password:
+        raise HTTPException(
+            status_code=400,
+            detail="비밀번호는 영문, 숫자, 특수문자를 포함한 9~16자여야 합니다.",
+        )
+
+    token_hash = _password_reset_digest(f"password-reset-token:{payload.reset_token.strip()}")
+    now = datetime.utcnow()
+    record = await password_resets_collection.find_one(
+        {"token_hash": token_hash, "verified_at": {"$ne": None}, "expires_at": {"$gt": now}}
+    )
+    if not record:
+        raise HTTPException(status_code=400, detail="비밀번호 재설정 인증이 만료되었어요. 다시 진행해 주세요.")
+
+    user = await users_collection.find_one({"account_id": record["account_id"]})
+    if (
+        not user
+        or str(user.get("provider", "local")).lower() != "local"
+        or safe_normalize_email(user.get("email")) != record.get("email")
+    ):
+        await password_resets_collection.delete_one({"_id": record["_id"]})
+        raise HTTPException(status_code=400, detail="계정 정보를 확인할 수 없습니다. 다시 진행해 주세요.")
+
+    await users_collection.update_one(
+        {"_id": user["_id"]},
+        {"$set": {"password": hash_password(password), "password_updated_at": now}},
+    )
+    await password_resets_collection.delete_one({"_id": record["_id"]})
+    return {"message": "비밀번호를 변경했습니다. 새 비밀번호로 로그인해 주세요."}
+
+
 @app.get("/api/auth/session")
 async def get_auth_session(request: Request):
     user = await authenticated_user_profile(request)
     return {
         "id": str(user["_id"]),
-        "account_id": user.get("account_id"),
+        "account_id": user.get("account_id") or authenticated_account_id(request),
         "nickname": user.get("nickname"),
         "provider": user.get("provider", "local"),
         "email": user.get("email"),
@@ -3780,13 +5249,92 @@ async def get_auth_session(request: Request):
     }
 
 
+@app.post("/api/auth/social/{provider}")
+async def login_with_verified_social_token(provider: str, payload: SocialTokenSchema):
+    provider = provider.strip().lower()
+    profile = await verify_social_token(
+        provider, payload.token, token_type=payload.token_type or "provider"
+    )
+    subject = str(profile.get("id") or "").strip()
+    if not subject or is_admin_account_id(subject):
+        raise HTTPException(status_code=401, detail="소셜 계정을 확인하지 못했습니다.")
+    user = await users_collection.find_one({"account_id": subject})
+    if not user:
+        legacy_field = "social_id" if provider == "google" else "kakao_id"
+        user = await users_collection.find_one({"provider": provider, legacy_field: subject})
+    now = datetime.utcnow()
+    if user:
+        if str(user.get("provider") or "local").lower() != provider:
+            raise HTTPException(status_code=409, detail="다른 로그인 방식으로 가입된 계정입니다.")
+        if account_is_blocked(user):
+            raise HTTPException(status_code=403, detail="현재 사용할 수 없는 계정입니다.")
+        await users_collection.update_one({"_id": user["_id"]}, {"$set": {"last_login": now}})
+    else:
+        user = {"account_id": subject, "provider": provider, "provider_id": subject,
+                "nickname": str(profile.get("nickname") or "동화 친구")[:80],
+                "email": normalize_email(profile.get("email")), "password": None,
+                "social_info": {"provider": provider, "social_id": subject},
+                "account_status": "active", "warning_count": 0, "report_count": 0,
+                "schema_version": 2, "created_at": now, "last_login": now}
+        try:
+            result = await users_collection.insert_one(user)
+        except DuplicateKeyError as error:
+            raise HTTPException(status_code=409, detail="이미 가입된 계정입니다. 다시 로그인해 주세요.") from error
+        user["_id"] = result.inserted_id
+    token_user = {**user, "account_id": user.get("account_id") or subject}
+    return {"id": str(user["_id"]), "account_id": token_user["account_id"],
+            "nickname": user.get("nickname"), "provider": provider, "email": user.get("email"),
+            "phone": user.get("phone"), "address": user.get("address"),
+            "access_token": issue_access_token(token_user), "token_type": "bearer"}
+
+
+class AccountIdCheckSchema(BaseModel):
+    account_id: str
+
+
+def normalize_signup_id(value: str) -> str:
+    account_id = value.strip()
+    if not account_id or len(account_id) > 120 or any(c.isspace() for c in account_id):
+        raise HTTPException(status_code=422, detail="아이디는 공백 없이 1~120자로 입력해 주세요.")
+    return account_id
+
+
+@app.post("/api/users/check-id")
+async def check_signup_account_id(payload: AccountIdCheckSchema):
+    account_id = normalize_signup_id(payload.account_id)
+    if is_admin_account_id(account_id):
+        return {"available": False}
+    return {"available": await users_collection.find_one({"account_id": account_id}, {"_id": 1}) is None}
+
+
 @app.post("/api/users/register", response_description="Register user")
 async def register_user(user: UserSchema):
+    user.account_id = normalize_signup_id(user.account_id)
+    if user.provider != "local":
+        raise HTTPException(status_code=403, detail="소셜 로그인은 인증된 로그인 API를 이용해 주세요.")
     if is_admin_account_id(user.account_id):
         raise HTTPException(
             status_code=403,
             detail="The administrator account ID is reserved.",
         )
+    password = user.password or ""
+    if not (9 <= len(password) <= 16 and re.search(r"[A-Za-z]", password)
+            and re.search(r"[0-9]", password)
+            and re.search(r'''[!@#\$%^&*(),.?":{}|<>]''', password)):
+        raise HTTPException(status_code=422, detail="비밀번호는 영문, 숫자, 특수문자를 포함한 9~16자여야 합니다.")
+    user.nickname = user.nickname.strip()
+    if not user.nickname or len(user.nickname) > 80:
+        raise HTTPException(status_code=422, detail="이름은 1~80자로 입력해 주세요.")
+    if user.birth:
+        try:
+            birth = datetime.strptime(user.birth, "%Y-%m-%d")
+            if birth.strftime("%Y-%m-%d") != user.birth or birth.date() > datetime.utcnow().date():
+                raise ValueError("invalid birth date")
+        except ValueError:
+            raise HTTPException(status_code=422, detail="생년월일은 YYYY-MM-DD 형식의 과거 날짜로 입력해 주세요.")
+    existing = await users_collection.find_one({"account_id": user.account_id})
+    if existing:
+        raise HTTPException(status_code=409, detail="이미 사용 중인 아이디입니다.")
     email = normalize_email(user.email)
     if user.provider == "local" and email:
         await consume_email_verification_token(email, user.email_verification_token)
@@ -3805,35 +5353,10 @@ async def register_user(user: UserSchema):
     user_dict["report_count"] = 0
     user_dict["schema_version"] = 2
 
-    existing = await users_collection.find_one({"account_id": user.account_id})
-    if existing:
-        existing_provider = existing.get("provider", "local")
-        if user.provider == "local" or existing_provider == "local":
-            raise HTTPException(status_code=409, detail="?대? 媛?낅맂 ?꾩씠?붿엯?덈떎.")
-
-        update_fields = {
-            key: value
-            for key, value in user_dict.items()
-            if value is not None and key not in {"created_at", "password"}
-        }
-        if user.password:
-            update_fields["password"] = hash_password(user.password)
-        if update_fields:
-            await users_collection.update_one(
-                {"_id": existing["_id"]},
-                {"$set": update_fields},
-            )
-        auth_user = {**existing, **update_fields}
-        return {
-            "message": f"{user.nickname}?? 湲곗〈 怨꾩젙?쇰줈 濡쒓렇?몃릺?덉뒿?덈떎.",
-            "account_id": user.account_id,
-            "id": str(existing["_id"]),
-            "status": "existing",
-            "access_token": issue_access_token(auth_user),
-            "token_type": "bearer",
-        }
-
-    result = await users_collection.insert_one(user_dict)
+    try:
+        result = await users_collection.insert_one(user_dict)
+    except DuplicateKeyError as error:
+        raise HTTPException(status_code=409, detail="이미 사용 중인 아이디입니다.") from error
 
     if result.inserted_id:
         created_user = {**user_dict, "_id": result.inserted_id}
@@ -3856,6 +5379,8 @@ async def login_user(login_data: LoginSchema):
         raise HTTPException(status_code=404, detail="媛?낅맂 怨꾩젙??李얠쓣 ???놁뒿?덈떎.")
     if user.get("account_status") == "deleted":
         raise HTTPException(status_code=410, detail="탈퇴한 계정입니다.")
+    if account_is_blocked(user):
+        raise HTTPException(status_code=403, detail="현재 사용할 수 없는 계정입니다.")
 
     provider = user.get("provider", "local")
     if provider != "local":
@@ -4046,26 +5571,26 @@ async def get_user_by_account(account_id: str):
     }
 
 
-def serialize_scene(scene: dict):
+def serialize_scene(scene: dict, fallback_step: int = 1):
     story_text = scene.get("content")
     if story_text is None:
-        story_text = scene.get("story_text", "")
+        story_text = scene.get("story_text") or scene.get("text", "")
     choice_made = scene.get("user_choice")
     if choice_made is None:
-        choice_made = scene.get("choice_made")
+        choice_made = scene.get("choice_made") or scene.get("chosen")
     return {
-        "step_number": scene.get("step_number", 1),
+        "step_number": scene.get("step_number", fallback_step),
         "story_text": story_text or "",
         "choice_made": choice_made,
-        "story_emotion": scene.get("story_emotion"),
+        "offered_choices": scene.get("options") or scene.get("choices") or [],
         "selected_choice_emotion": scene.get("selected_choice_emotion"),
+        "story_emotion": scene.get("story_emotion"),
         "scene_contract": scene.get("scene_contract"),
         "video_url": scene.get("video_url"),
         "image_url": scene.get("image_url"),
         "media_job_id": serialize_object_id(scene.get("media_job_id")),
         "media_status": scene.get("media_status"),
         "media_error": scene.get("media_error"),
-        "media_requested_video": scene.get("media_requested_video", False),
         "created_at": serialize_datetime(scene.get("created_at")),
     }
 
@@ -4090,7 +5615,12 @@ def serialize_vocabulary(vocab: dict):
     }
 
 
-def serialize_story(story: dict, vocabularies: Optional[list] = None):
+def serialize_story(
+    story: dict,
+    vocabularies: Optional[list] = None,
+    *,
+    is_shared: Optional[bool] = None,
+):
     scenes = story.get("scenes", [])
     sorted_scenes = sorted(
         scenes,
@@ -4098,6 +5628,13 @@ def serialize_story(story: dict, vocabularies: Optional[list] = None):
     )
     generation_meta = story.get("generation_meta") or {}
     prompt_inputs = generation_meta.get("prompt_inputs") or {}
+    pending_choices = story.get("pending_choices")
+    if not pending_choices and story.get("mode") == "branching":
+        last_scene = sorted_scenes[-1] if sorted_scenes else {}
+        pending_choices = (last_scene.get("choices") or []) if story.get("status") != "completed" else []
+    overrides = story.get("character_overrides") or {}
+    if story.get("mode") == "branching" and story.get("character_key") and not overrides.get("hero"):
+        overrides = {**overrides, "hero": str(story["character_key"])}
     return {
         "id": str(story["_id"]),
         "user_id": str(story.get("user_id", "")),
@@ -4106,17 +5643,23 @@ def serialize_story(story: dict, vocabularies: Optional[list] = None):
         "age": story.get("target_age") or story.get("age", ""),
         "prompt": prompt_inputs.get("title", story.get("prompt", story.get("title", ""))),
         "characters": story.get("characters", {}),
-        "character_overrides": story.get("character_overrides", {}),
+        "character_overrides": overrides,
         "story_cast": story.get("story_cast", []),
+        "story_plan": story.get("story_plan"),
         "ai_story_id": story.get("ai_story_id"),
         "runtime_state": story.get("runtime_state"),
-        "pending_choices": story.get("pending_choices", []),
+        "pending_choices": pending_choices or [],
         "pending_choice_emotions": story.get("pending_choice_emotions", []),
-        "read_progress": story.get("read_progress", 0),
-        "completed": story.get("completed", False),
-        "assembled_video_url": story.get("assembled_video_url"),
+        "read_progress": story.get("read_progress", max(1, len(sorted_scenes))),
+        "completed": story_is_completed(story),
+        "is_shared": bool(story.get("is_shared", False) if is_shared is None else is_shared),
         "created_at": serialize_datetime(story.get("created_at")),
-        "scenes": [serialize_scene(scene) for scene in sorted_scenes],
+        "scenes": [serialize_scene(scene, index) for index, scene in enumerate(sorted_scenes, 1)],
+        "assembled_video_url": story.get("assembled_video_url"),
+        "assembled_video_status": story.get("assembled_video_status") or (
+            "completed" if story.get("assembled_video_url") else None
+        ),
+        "assembled_video_error": story.get("assembled_video_error"),
         "vocab": [serialize_vocabulary(vocab) for vocab in vocabularies or []],
     }
 
@@ -4126,10 +5669,27 @@ async def list_user_stories(user_id: str):
     if not ObjectId.is_valid(user_id):
         raise HTTPException(status_code=400, detail="?좏슚?섏? ?딆? ?ъ슜??ID?낅땲??")
 
-    stories = await stories_collection.find({"user_id": user_id_filter(user_id)}).to_list(length=200)
+    user = await users_collection.find_one({"_id": ObjectId(user_id)})
+    owners = story_owner_ids(user) if user else [user_id, ObjectId(user_id)]
+    stories = await stories_collection.find({"user_id": {"$in": owners}}).to_list(length=200)
     stories.sort(key=lambda item: serialize_datetime(item.get("created_at")), reverse=True)
 
     story_ids = [story["_id"] for story in stories]
+    story_id_strings = [str(story_id) for story_id in story_ids]
+    shared_story_ids = set()
+    if story_id_strings:
+        shared_posts = await community_posts_collection.find(
+            {
+                "story_id": {"$in": story_id_strings},
+                "is_hidden": {"$ne": True},
+            },
+            {"story_id": 1},
+        ).to_list(length=1000)
+        shared_story_ids = {
+            str(post.get("story_id"))
+            for post in shared_posts
+            if post.get("story_id")
+        }
     vocabularies_by_story = {}
     if story_ids:
         vocabularies = await vocabularies_collection.find(
@@ -4141,60 +5701,14 @@ async def list_user_stories(user_id: str):
 
     return {
         "stories": [
-            serialize_story(story, vocabularies_by_story.get(str(story["_id"]), []))
+            serialize_story(
+                story,
+                vocabularies_by_story.get(str(story["_id"]), []),
+                is_shared=str(story["_id"]) in shared_story_ids,
+            )
             for story in stories
         ]
     }
-
-
-@app.post("/api/stories/{story_id}/video/assemble")
-async def assemble_story_video(story_id: str, request: Request):
-    from story_video_assembly import MAX_SCENES, assemble_scene_videos
-
-    story = await require_story_owner(story_id, request)
-    if not story.get("completed"):
-        raise HTTPException(status_code=409, detail="Complete the story before assembling its video.")
-    scenes = sorted(story.get("scenes") or [], key=lambda scene: scene.get("step_number", 0))
-    if not scenes or len(scenes) > MAX_SCENES:
-        raise HTTPException(status_code=400, detail="The story must have 1 to 20 scenes.")
-    ids = []
-    missing = []
-    for scene in scenes:
-        match = re.fullmatch(r"/api/media/videos/([0-9a-fA-F]{24})", str(scene.get("video_url") or ""))
-        if match:
-            ids.append(match.group(1))
-        else:
-            missing.append(scene.get("step_number"))
-    if missing:
-        raise HTTPException(status_code=409, detail={"message": "Scene videos are missing.", "missing_scenes": missing})
-    for file_id in ids:
-        records = await media_files_bucket.find({"_id": ObjectId(file_id)}).to_list(length=1)
-        metadata = (records[0].get("metadata") or {}) if records else {}
-        if str(metadata.get("story_id") or "") != story_id or not owner_matches(metadata.get("owner_user_id"), authenticated_user_id(request)):
-            raise HTTPException(status_code=403, detail="Scene video access denied.")
-    existing_url = str(story.get("assembled_video_url") or "")
-    existing = re.fullmatch(r"/api/media/videos/([0-9a-fA-F]{24})", existing_url)
-    if existing and story.get("assembled_video_sources") == ids:
-        records = await media_files_bucket.find({"_id": ObjectId(existing.group(1))}).to_list(length=1)
-        metadata = (records[0].get("metadata") or {}) if records else {}
-        if str(metadata.get("story_id") or "") == story_id and owner_matches(metadata.get("owner_user_id"), authenticated_user_id(request)):
-            return {"video_url": existing_url, "scene_count": len(scenes), "reused": True}
-    try:
-        clips = [await download_gridfs_file(file_id) for file_id in ids]
-        if sum(map(len, clips)) > 120_000_000:
-            raise ValueError("Scene videos are too large")
-        result = await asyncio.to_thread(assemble_scene_videos, clips)
-    except (ValueError, NoFile) as error:
-        raise HTTPException(status_code=400, detail=str(error)) from error
-    video = await upload_generated_media_file(
-        content=result, content_type="video/mp4", media_kind="video",
-        story_id=story_id, owner_user_id=authenticated_user_id(request),
-        provider="story-assembly", model="crossfade-v1",
-    )
-    await stories_collection.update_one({"_id": story["_id"]}, {"$set": {
-        "assembled_video_url": video["url"], "assembled_video_sources": ids,
-    }})
-    return {"video_url": video["url"], "scene_count": len(scenes)}
 
 
 @app.post("/api/stories/create", response_description="?덈줈???숉솕 ?몄뀡 ?앹꽦")
@@ -4238,7 +5752,7 @@ async def create_story(story: StorySchema, request: Request):
         "character_overrides": character_overrides,
         "story_cast": story_cast,
         "character_identity_locked": bool(story_cast),
-        "generation_status": "completed",
+        "generation_status": "in_progress",
         "generation_meta": {
             "text_model": "fairytale-app",
             "tts_enabled": False,
@@ -4266,16 +5780,388 @@ async def create_story(story: StorySchema, request: Request):
     raise HTTPException(status_code=500, detail="?숉솕 ?몄뀡 ?앹꽦 ?곗씠?곕쿋?댁뒪 ?ㅻ쪟")
 
 
-@app.put('/api/stories/{story_id}/reading-state')
-async def save_story_reading_state(story_id: str, state: StoryReadingStateSchema, request: Request):
-    if not ObjectId.is_valid(story_id):
-        raise HTTPException(status_code=400, detail='Invalid story ID.')
+@app.get("/api/users/{user_id}/journey-videos")
+async def list_user_journey_videos(user_id: str, request: Request):
+    user = await authenticated_user_profile(request)
+    owners = story_owner_ids(user)
+    if user_id not in {str(value) for value in owners}:
+        raise HTTPException(status_code=403, detail="Only the signed-in user's videos are available.")
+    stories = await stories_collection.find(
+        {"user_id": {"$in": owners}},
+        {
+            "assembled_video_url": 1,
+            "assembled_video_status": 1,
+            "assembled_video_error": 1,
+            "assembled_video_updated_at": 1,
+        },
+    ).to_list(length=200)
+    return {
+        "videos": [
+            {
+                "story_id": str(story["_id"]),
+                "status": story.get("assembled_video_status") or (
+                    "completed" if story.get("assembled_video_url") else None
+                ),
+                "video_url": story.get("assembled_video_url"),
+                "error": story.get("assembled_video_error"),
+                "updated_at": serialize_datetime(story.get("assembled_video_updated_at")),
+            }
+            for story in stories
+        ]
+    }
+
+
+@app.put("/api/stories/{story_id}/reading-state")
+async def save_story_reading_state(story_id: str, payload: StoryReadingStateSchema, request: Request):
     await require_story_owner(story_id, request)
-    if len(state.pending_choices) != len(state.pending_choice_emotions):
-        raise HTTPException(status_code=422, detail='Choice emotions must preserve choice positions.')
-    await stories_collection.update_one({'_id': ObjectId(story_id)}, {
-        '$set': {**state.model_dump(), 'updated_at': datetime.utcnow()}})
-    return {'story_id': story_id, 'saved': True}
+    fields = payload.model_dump()
+    fields["generation_status"] = "completed" if payload.completed else "in_progress"
+    fields["updated_at"] = datetime.utcnow()
+    await stories_collection.update_one({"_id": ObjectId(story_id)}, {"$set": fields})
+    if payload.completed:
+        try:
+            await enqueue_story_journey_video(story_id)
+        except Exception:
+            logger.exception("Could not enqueue the completed story video for %s", story_id)
+    return {"story_id": story_id, "saved": True}
+
+
+@app.get("/api/stories/{story_id}/emotion-analysis")
+async def story_emotion_analysis(story_id: str, request: Request):
+    story = await require_story_owner(story_id, request)
+    scenes = story.get("scenes") or []
+    if not any(scene.get("user_choice") or scene.get("choice_made") for scene in scenes):
+        raise HTTPException(status_code=409, detail="분석할 선택 기록이 아직 없습니다.")
+    return stored_choice_emotion_report(story)
+
+
+@app.get("/api/stories/{story_id}/psych-analysis")
+async def get_story_psych_analysis(story_id: str, request: Request):
+    story = await require_story_owner(story_id, request)
+    return {
+        "story_id": story_id,
+        "psych_result": story.get("psych_analysis_result"),
+        "analysis_key": story.get("psych_analysis_key"),
+    }
+
+
+@app.put("/api/stories/{story_id}/psych-analysis")
+async def save_story_psych_analysis(
+    story_id: str,
+    payload: StoryPsychAnalysisSchema,
+    request: Request,
+):
+    await require_story_owner(story_id, request)
+    encoded = json.dumps(
+        payload.psych_result,
+        ensure_ascii=False,
+        default=str,
+    ).encode("utf-8")
+    if len(encoded) > 64 * 1024:
+        raise HTTPException(status_code=413, detail="해설 결과가 너무 큽니다.")
+    await stories_collection.update_one(
+        {"_id": ObjectId(story_id)},
+        {
+            "$set": {
+                "psych_analysis_result": payload.psych_result,
+                "psych_analysis_key": payload.analysis_key,
+                "psych_analysis_updated_at": datetime.utcnow(),
+            }
+        },
+    )
+    return {"story_id": story_id, "saved": True}
+
+
+def emotion_scenes_fingerprint(scenes):
+    relevant = [{"step_number": s.get("step_number", 0),
+                 "content": str(s.get("content") or "")[:12000],
+                 "choice": str(s.get("user_choice") or s.get("choice_made") or "")[:1000]}
+                for s in scenes if isinstance(s, dict)]
+    payload = json.dumps(relevant, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def stored_choice_emotion_report(story):
+    raw_scenes = story.get("scenes") or []
+    scenes = sorted(raw_scenes, key=lambda scene: scene.get("step_number", 0))
+    selected_scenes = [
+        scene for scene in scenes
+        if isinstance(scene, dict) and (scene.get("user_choice") or scene.get("choice_made"))
+    ]
+    saved = story.get("choice_emotion_report") or {}
+    if not isinstance(saved, dict):
+        saved = {}
+    cached_report = saved.get("report")
+    cached_items = cached_report.get("items") if isinstance(cached_report, dict) else None
+    cache_matches = saved.get("fingerprint") == emotion_scenes_fingerprint(raw_scenes)
+    cache_is_prefix = (
+        not cache_matches
+        and isinstance(cached_items, list)
+        and len(selected_scenes) > len(cached_items)
+    )
+    if (cache_matches
+            and isinstance(cached_items, list)
+            and len(cached_items) >= len(selected_scenes)):
+        return cached_report
+
+    items_by_step = {}
+    if (cache_matches or cache_is_prefix) and isinstance(cached_items, list):
+        for index, item in enumerate(cached_items):
+            if not isinstance(item, dict) or not isinstance(item.get("scores"), dict):
+                continue
+            step = item.get("step")
+            step = step if isinstance(step, int) and step > 0 else index + 1
+            items_by_step[step] = dict(item, step=step)
+
+    for ordinal, scene in enumerate(selected_scenes, start=1):
+        emotion = scene.get("selected_choice_emotion")
+        scores = emotion.get("scores") if isinstance(emotion, dict) else None
+        if not isinstance(scores, dict):
+            continue
+        valid_scores = {
+            str(label): float(score)
+            for label, score in scores.items()
+            if isinstance(score, (int, float)) and not isinstance(score, bool) and 0 <= score <= 1
+        }
+        if not valid_scores:
+            continue
+        label = str(emotion.get("primary_emotion") or "")
+        items_by_step[ordinal] = {
+            "step": ordinal,
+            "label": label or None,
+            "status": "classified" if label else "uncertain",
+            "scores": valid_scores,
+        }
+
+    items = [items_by_step[key] for key in sorted(items_by_step)]
+    model = (
+        cached_report.get("model") if isinstance(cached_report, dict)
+        else "한국어 대화 감정분류 v1 (KLUE-RoBERTa)"
+    )
+    return {
+        "model": model,
+        "items": items,
+        "scope": "문장 표현의 추정이며 아이의 감정이나 심리 진단이 아닙니다. 동화 선택지 성능은 검증되지 않았습니다.",
+        "missing_choices": max(0, len(selected_scenes) - len(items)),
+    }
+
+
+def summarize_choice_emotions(stories, temporary_analyses=()):
+    totals, counts, models = {}, {}, set()
+    groups = {}
+    pending_ids = []
+    pending_temporary_ids = []
+    analyzed = decisions = eligible = temporary_eligible = 0
+
+    def add_report(report, record_id, *, temporary=False, title="", recorded_at=None):
+        nonlocal analyzed, decisions
+        items = report.get("items") if isinstance(report, dict) else None
+        if not items:
+            if record_id is not None:
+                (pending_temporary_ids if temporary else pending_ids).append(str(record_id))
+            return
+        analyzed += 1
+        model = str(report.get("model") or "알 수 없는 모델")
+        models.add(model)
+        story_groups = {}
+        for item in items:
+            scores = item.get("scores") if isinstance(item, dict) else None
+            if not isinstance(scores, dict):
+                continue
+            valid = {str(key): float(value) for key, value in scores.items()
+                     if isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value <= 1}
+            if not valid:
+                continue
+            decisions += 1
+            labels = tuple(sorted(valid))
+            group = groups.setdefault((model, labels), {"totals": {}, "decisions": 0, "trend": []})
+            story_group = story_groups.setdefault((model, labels), {"totals": {}, "decisions": 0})
+            group["decisions"] += 1
+            story_group["decisions"] += 1
+            for key, value in valid.items():
+                totals[key] = totals.get(key, 0.0) + value
+                counts[key] = counts.get(key, 0) + 1
+                group["totals"][key] = group["totals"].get(key, 0.0) + value
+                story_group["totals"][key] = story_group["totals"].get(key, 0.0) + value
+        for key, story_group in story_groups.items():
+            groups[key]["trend"].append({
+                "story_id": str(record_id or ""),
+                "title": str(title or "동화"),
+                "recorded_at": serialize_optional_datetime(recorded_at),
+                "averages": {label: value / story_group["decisions"]
+                             for label, value in story_group["totals"].items()},
+            })
+        if report.get("missing_choices") and record_id is not None:
+            (pending_temporary_ids if temporary else pending_ids).append(str(record_id))
+
+    for story in stories:
+        scenes = story.get("scenes") or []
+        if not any(isinstance(scene, dict) and (scene.get("user_choice") or scene.get("choice_made")) for scene in scenes):
+            continue
+        eligible += 1
+        report = stored_choice_emotion_report(story)
+        add_report(report, story.get("_id"), title=story.get("title"),
+                   recorded_at=story.get("updated_at") or story.get("created_at"))
+
+    for record in temporary_analyses:
+        scenes = record.get("scenes") or []
+        has_saved_choice = any(
+            isinstance(scene, dict)
+            and str(scene.get("user_choice") or "").strip()
+            for scene in scenes
+        )
+        if not has_saved_choice and not (record.get("choice_count") or 0):
+            continue
+        eligible += 1
+        temporary_eligible += 1
+        add_report(record.get("report"), record.get("temporary_story_id"), temporary=True,
+                   title=record.get("title"),
+                   recorded_at=record.get("updated_at") or record.get("created_at"))
+
+    return {"total_stories": eligible, "analyzed_stories": analyzed,
+            "decisions": decisions, "models": sorted(models),
+            "pending_story_ids": pending_ids,
+            "temporary_stories": temporary_eligible,
+            "pending_temporary_story_ids": pending_temporary_ids,
+            "averages": {key: value / counts[key] for key, value in totals.items()},
+            "groups": [
+                {"model": model, "labels": list(labels), "decisions": group["decisions"],
+                 "averages": {key: value / group["decisions"] for key, value in group["totals"].items()},
+                 "trend": sorted(group["trend"], key=lambda point: point["recorded_at"] or "")[-5:]}
+                for (model, labels), group in sorted(groups.items(), key=lambda item: (item[0][0], item[0][1]))
+            ]}
+
+
+@app.get("/api/users/{user_id}/emotion-summary")
+async def user_emotion_summary(user_id: str, request: Request):
+    if user_id != authenticated_user_id(request):
+        raise HTTPException(status_code=403, detail="본인의 분석 결과만 조회할 수 있습니다.")
+    if not ObjectId.is_valid(user_id):
+        raise HTTPException(status_code=400, detail="Invalid user ID.")
+    stories = await stories_collection.find({"user_id": user_id_filter(user_id)}).to_list(length=None)
+    temporary_analyses = await temporary_emotion_analyses_collection.find(
+        {"user_id": user_id},
+        {"_id": 0, "temporary_story_id": 1, "choice_count": 1, "report": 1,
+         "title": 1, "updated_at": 1, "created_at": 1},
+    ).to_list(length=None)
+    return summarize_choice_emotions(stories, temporary_analyses)
+
+
+@app.post("/api/users/{user_id}/temporary-emotion-analyses")
+async def save_temporary_emotion_analysis(
+    user_id: str,
+    payload: TemporaryEmotionAnalysisSchema,
+    request: Request,
+):
+    owner_id = authenticated_user_id(request)
+    if user_id != owner_id:
+        raise HTTPException(status_code=403, detail="본인의 분석 결과만 저장할 수 있습니다.")
+    if not ObjectId.is_valid(user_id):
+        raise HTTPException(status_code=400, detail="Invalid user ID.")
+
+    scenes = [scene.model_dump() for scene in payload.scenes]
+    if not any(str(scene.get("user_choice") or "").strip() for scene in scenes):
+        raise HTTPException(status_code=409, detail="분석할 선택 기록이 아직 없습니다.")
+
+    try:
+        report = await asyncio.to_thread(analyze_choices, scenes)
+    except Exception as exc:
+        logger.warning(
+            "Temporary emotion classifier request failed: %s",
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=502,
+            detail="감정 분류 모델 서버에 연결하지 못했습니다.",
+        ) from exc
+
+    if not report.get("items"):
+        raise HTTPException(
+            status_code=502,
+            detail="감정 분류 모델이 분석 결과를 반환하지 않았습니다.",
+        )
+
+    now = datetime.utcnow()
+    record = {
+        "user_id": user_id,
+        "temporary_story_id": payload.temporary_story_id,
+        "title": payload.title,
+        "scenes": scenes,
+        "choice_count": sum(
+            bool(str(scene.get("user_choice") or "").strip()) for scene in scenes
+        ),
+        "report": report,
+        "updated_at": now,
+    }
+    await temporary_emotion_analyses_collection.update_one(
+        {"user_id": user_id, "temporary_story_id": payload.temporary_story_id},
+        {
+            "$set": record,
+            "$unset": {"psych_result": ""},
+            "$setOnInsert": {"created_at": now},
+        },
+        upsert=True,
+    )
+    return {
+        "temporary_story_id": payload.temporary_story_id,
+        "title": payload.title,
+        "saved": True,
+        "report": report,
+        "updated_at": now.isoformat(),
+    }
+
+
+@app.put(
+    "/api/users/{user_id}/temporary-emotion-analyses/{temporary_story_id}"
+)
+async def save_temporary_emotion_explanation(
+    user_id: str,
+    temporary_story_id: str,
+    payload: TemporaryEmotionExplanationSchema,
+    request: Request,
+):
+    owner_id = authenticated_user_id(request)
+    if user_id != owner_id:
+        raise HTTPException(status_code=403, detail="본인의 분석 결과만 저장할 수 있습니다.")
+    encoded = json.dumps(payload.psych_result, ensure_ascii=False, default=str).encode("utf-8")
+    if len(encoded) > 64 * 1024:
+        raise HTTPException(status_code=413, detail="해설 결과가 너무 큽니다.")
+    result = await temporary_emotion_analyses_collection.update_one(
+        {"user_id": user_id, "temporary_story_id": temporary_story_id},
+        {"$set": {"psych_result": payload.psych_result, "updated_at": datetime.utcnow()}},
+    )
+    if result.matched_count == 0:
+        raise HTTPException(status_code=404, detail="저장된 임시 감정 분석 결과가 없습니다.")
+    return {"saved": True, "temporary_story_id": temporary_story_id}
+
+
+@app.get(
+    "/api/users/{user_id}/temporary-emotion-analyses/{temporary_story_id}"
+)
+async def get_temporary_emotion_analysis(
+    user_id: str,
+    temporary_story_id: str,
+    request: Request,
+):
+    owner_id = authenticated_user_id(request)
+    if user_id != owner_id:
+        raise HTTPException(status_code=403, detail="본인의 분석 결과만 조회할 수 있습니다.")
+    record = await temporary_emotion_analyses_collection.find_one(
+        {"user_id": user_id, "temporary_story_id": temporary_story_id},
+        {"_id": 0},
+    )
+    if not record:
+        raise HTTPException(
+            status_code=404,
+            detail="저장된 임시 감정 분석 결과가 없습니다.",
+        )
+    created_at = record.get("created_at")
+    updated_at = record.get("updated_at")
+    return {
+        **record,
+        "created_at": created_at.isoformat() if created_at else None,
+        "updated_at": updated_at.isoformat() if updated_at else None,
+    }
 
 
 @app.put(
@@ -4346,11 +6232,15 @@ async def push_scene(story_id: str, scene: SceneSchema, request: Request):
         "step_number": scene.step_number,
         "content": scene.story_text,
         "audio_url": "",
-        "options": [],
+        "options": [
+            str(option).strip()[:300]
+            for option in scene.offered_choices
+            if str(option).strip()
+        ][:5],
         "user_choice_key": f"choice_{scene.step_number}" if scene.choice_made else "",
         "user_choice": scene.choice_made,
-        "story_emotion": scene.story_emotion,
         "selected_choice_emotion": scene.selected_choice_emotion,
+        "story_emotion": scene.story_emotion,
         "scene_contract": (
             scene.scene_contract.model_dump(exclude_none=True)
             if scene.scene_contract
@@ -4362,38 +6252,28 @@ async def push_scene(story_id: str, scene: SceneSchema, request: Request):
         "created_at": scene.created_at or datetime.utcnow(),
     }
 
+    update = {key: value for key, value in scene_dict.items()
+              if key not in {"created_at", "image_url", "video_url", "audio_url", "options", "difficult_words"}
+              and value is not None}
+    if scene.choice_made is None:
+        update.pop("user_choice_key", None)
+    if scene.offered_choices:
+        update["options"] = scene_dict["options"]
+    for key in ("image_url", "video_url"):
+        if scene_dict[key] is not None:
+            update[key] = scene_dict[key]
     result = await stories_collection.update_one(
-        {"_id": ObjectId(story_id),
-         "scenes": {"$not": {"$elemMatch": {"step_number": scene.step_number}}}},
-        {
-            "$push": {"scenes": scene_dict},
-            "$set": {"updated_at": datetime.utcnow()},
-        },
+        {"_id": ObjectId(story_id), "scenes.step_number": scene.step_number},
+        {"$set": {**{f"scenes.$.{key}": value for key, value in update.items()},
+                  "updated_at": datetime.utcnow()}},
     )
-
-    if result.modified_count > 0:
+    if not result.matched_count:
+        result = await stories_collection.update_one(
+            {"_id": ObjectId(story_id), "scenes.step_number": {"$ne": scene.step_number}},
+            {"$push": {"scenes": scene_dict}, "$set": {"updated_at": datetime.utcnow()}},
+        )
+    if result.matched_count:
         return {"message": f"{scene.step_number}???곗씠?곌? ??λ릺?덉뒿?덈떎."}
-
-    existing = await stories_collection.find_one(
-        {"_id": ObjectId(story_id)}, {"scenes": 1}
-    )
-    if existing:
-        for saved in existing.get("scenes", []):
-            if saved.get("step_number") == scene.step_number:
-                if (saved.get("content") == scene.story_text and
-                    (saved.get("user_choice") or None) == (scene.choice_made or None)):
-                    backfill_fields = {}
-                    if scene.image_url and not saved.get("image_url"):
-                        backfill_fields["scenes.$.image_url"] = scene.image_url
-                    if scene.video_url and not saved.get("video_url"):
-                        backfill_fields["scenes.$.video_url"] = scene.video_url
-                    if backfill_fields:
-                        await stories_collection.update_one(
-                            {"_id": ObjectId(story_id), "scenes.step_number": scene.step_number},
-                            {"$set": {**backfill_fields, "updated_at": datetime.utcnow()}},
-                        )
-                    return {"message": "Scene already saved."}
-                raise HTTPException(status_code=409, detail="Scene step already exists with different content.")
 
     raise HTTPException(status_code=404, detail="?대떦 ?숉솕 ?몄뀡??李얠쓣 ???놁뒿?덈떎.")
 
@@ -4436,7 +6316,6 @@ async def persist_scene_media(
     media_job_id: Optional[str] = None,
     media_status: Optional[str] = None,
     media_error: Optional[str] = None,
-    media_requested_video: Optional[bool] = None,
     expected_media_job_id: Optional[str] = None,
 ):
     update_data = {}
@@ -4455,8 +6334,6 @@ async def persist_scene_media(
     if media_status:
         update_data["scenes.$.media_status"] = media_status
         update_data["scenes.$.media_error"] = media_error
-    if media_requested_video is not None:
-        update_data["scenes.$.media_requested_video"] = media_requested_video
     if not update_data:
         return False
 
@@ -4477,6 +6354,11 @@ async def persist_scene_media(
         query,
         {"$set": {**update_data, "updated_at": datetime.utcnow()}},
     )
+    if result.matched_count and (image_file_id or image_url):
+        try:
+            await enqueue_story_journey_video(story_id)
+        except Exception:
+            logger.exception("Could not enqueue the updated story video for %s", story_id)
     return result.matched_count > 0
 
 
@@ -4485,9 +6367,59 @@ async def stream_gridfs_file(file_id: str, request: Request):
     if object_id is None:
         raise HTTPException(status_code=400, detail="Invalid file_id.")
 
+    r2_record = await r2_media_index_collection.find_one({"_id": object_id})
+    if r2_record:
+        metadata = r2_record.get("metadata") or {}
+        auth = getattr(request.state, "auth", None) or {}
+        if not is_admin_account_id(auth.get("account_id")):
+            owner = str(metadata.get("owner_user_id") or "").strip()
+            story_id = serialize_object_id(metadata.get("story_id"))
+            job_id = serialize_object_id(metadata.get("job_id"))
+            if owner:
+                if not owner_matches(owner, authenticated_user_id(request)):
+                    raise HTTPException(status_code=403, detail="Media file access denied.")
+            elif story_id:
+                await require_story_owner(story_id, request)
+            elif job_id and ObjectId.is_valid(job_id):
+                job = await load_media_job(job_id, sync_scene=False)
+                await require_media_job_owner(job, request)
+            else:
+                raise HTTPException(status_code=403, detail="Media file access denied.")
+        try:
+            size = int(r2_record.get("size", -1))
+            if size < 0 or size > 128 * 1024 * 1024:
+                raise ValueError("Invalid R2 media size")
+            data = await r2_storage.get(r2_record["key"], size)
+            if len(data) != size or hashlib.sha256(data).hexdigest() != r2_record.get("sha256"):
+                raise ValueError("R2 media integrity check failed")
+        except Exception:
+            logger.exception("R2 media retrieval failed for %s", object_id)
+            raise HTTPException(status_code=503, detail="Media storage is unavailable.") from None
+        return Response(content=data, media_type=metadata.get("content_type") or "application/octet-stream",
+                        headers={"Cache-Control": "private, no-store"})
+
     try:
         grid_out = await media_files_bucket.open_download_stream(object_id)
     except NoFile:
+        legacy_story = await stories_collection.find_one({"$or": [
+            {"scenes": {"$elemMatch": {"image_file_id": file_id, "image_storage": "r2"}}},
+            {"scenes": {"$elemMatch": {"video_file_id": file_id, "video_storage": "r2"}}},
+        ]})
+        if legacy_story:
+            story_id = str(legacy_story["_id"])
+            await require_story_owner(story_id, request)
+            for scene in legacy_story.get("scenes", []):
+                for kind in ("image", "video"):
+                    if scene.get(f"{kind}_storage") == "r2" and str(scene.get(f"{kind}_file_id")) == file_id:
+                        try:
+                            limit = 10_000_000 if kind == "image" else 30_000_000
+                            data = await r2_storage.get(r2_storage.object_key(story_id, kind, file_id), limit)
+                        except Exception:
+                            logger.exception("Existing R2 media retrieval failed for %s", object_id)
+                            raise HTTPException(status_code=503, detail="Media storage is unavailable.") from None
+                        content_type = "image/png" if kind == "image" else "video/mp4"
+                        return Response(content=data, media_type=content_type,
+                                        headers={"Cache-Control": "private, no-store"})
         raise HTTPException(status_code=404, detail="Media file not found.")
 
     metadata = getattr(grid_out, "metadata", None) or {}
@@ -4513,6 +6445,37 @@ async def stream_gridfs_file(file_id: str, request: Request):
         if callable(close):
             close()
         raise
+
+    if metadata.get("storage") == "r2":
+        try:
+            size = int(getattr(grid_out, "length", 0))
+            if size < 0 or size > 128 * 1024 * 1024:
+                raise ValueError("Invalid legacy R2 media size")
+            data = await r2_storage.get(
+                r2_storage.legacy_media_object_key(str(object_id)),
+                size,
+            )
+            expected_digest = metadata.get("r2_sha256") or metadata.get("sha256")
+            if (
+                len(data) != size
+                or not expected_digest
+                or hashlib.sha256(data).hexdigest() != expected_digest
+            ):
+                raise ValueError("Legacy R2 media integrity check failed")
+        except Exception:
+            logger.exception("Legacy R2 media retrieval failed for %s", object_id)
+            close = getattr(grid_out, "close", None)
+            if callable(close):
+                close()
+            raise HTTPException(status_code=503, detail="Media storage is unavailable.") from None
+        close = getattr(grid_out, "close", None)
+        if callable(close):
+            close()
+        return Response(
+            content=data,
+            media_type=metadata.get("content_type") or "application/octet-stream",
+            headers={"Cache-Control": "private, no-store"},
+        )
 
     content_type = (
         metadata.get("content_type")
@@ -4688,7 +6651,7 @@ async def media_readiness(request: Request):
         else {"owner_user_id": authenticated_user_id(request)}
     )
     pending_count = await media_jobs_collection.count_documents(
-        {**queue_owner_filter, "status": {"$in": ["pending", "pending_cloudflare"]}}
+        {**queue_owner_filter, "status": "pending"}
     )
     running_count = await media_jobs_collection.count_documents(
         {**queue_owner_filter, "status": "running"}
@@ -4713,6 +6676,7 @@ async def media_readiness(request: Request):
 
     return {
         "status": "ok",
+        "provider": await checked_media_provider_readiness(),
         "progress_percent": progress_percent,
         "profiles": {
             "ready": ready_profile_count,
@@ -4929,16 +6893,135 @@ async def get_media_video(file_id: str, request: Request):
     return await stream_gridfs_file(file_id, request)
 
 
+@app.get("/api/stories/{story_id}/journey-video")
+async def get_existing_journey_video(story_id: str, request: Request):
+    story = await require_story_owner(story_id, request)
+    file_id = str(story.get("assembled_video_file_id") or "")
+    if not ObjectId.is_valid(file_id):
+        raise HTTPException(status_code=404, detail="완성된 동화 영상이 없어요.")
+    if story.get("assembled_video_storage") != "r2":
+        return await stream_gridfs_file(file_id, request)
+    try:
+        data = await r2_storage.get(r2_storage.object_key(story_id, "journey", file_id), 30_000_000)
+    except Exception:
+        logger.exception("Existing R2 journey retrieval failed")
+        raise HTTPException(status_code=503, detail="완성 영상을 불러오지 못했어요.") from None
+    return Response(content=data, media_type="video/mp4", headers={"Cache-Control": "private, no-store"})
+
+
+@app.get("/api/stories/{story_id}/journey-video/status")
+async def get_journey_video_status(story_id: str, request: Request):
+    story = await require_story_owner(story_id, request)
+    return {
+        "story_id": story_id,
+        "status": story.get("assembled_video_status") or (
+            "completed" if story.get("assembled_video_url") else None
+        ),
+        "video_url": story.get("assembled_video_url"),
+        "error": story.get("assembled_video_error"),
+        "attempts": int(story.get("assembled_video_attempts") or 0),
+    }
+
+
+@app.post("/api/stories/{story_id}/journey-video/retry")
+async def retry_journey_video(story_id: str, request: Request):
+    await require_story_owner(story_id, request)
+    result = await enqueue_story_journey_video(story_id, manual_retry=True)
+    if result.get("status") == "not_completed":
+        raise HTTPException(status_code=409, detail="동화를 완성한 후 영상을 만들 수 있어요.")
+    return {
+        "story_id": story_id,
+        "status": result.get("status"),
+        "video_url": result.get("video_url"),
+        "error": result.get("error"),
+    }
+
+
+@app.post("/api/stories/{story_id}/journey-video")
+async def assemble_journey_video(story_id: str, request: Request):
+    story = await require_story_owner(story_id, request)
+    scenes = story.get("scenes") or []
+    if not (story.get("completed") or story.get("status") == "completed" or story.get("generation_status") == "completed"):
+        raise HTTPException(status_code=409, detail="동화를 완성한 후 영상을 만들 수 있어요.")
+    ids = []
+    for scene in scenes:
+        file_id = str(scene.get("video_file_id") or "")
+        if not ObjectId.is_valid(file_id):
+            match = re.search(r"/api/media/videos/([0-9a-fA-F]{24})", str(scene.get("video_url") or ""))
+            file_id = match.group(1) if match else ""
+        if file_id:
+            ids.append(file_id)
+    if not ids:
+        raise HTTPException(status_code=409, detail="먼저 장면 영상을 만들어 주세요.")
+    if len(ids) > 20:
+        raise HTTPException(status_code=400, detail="장면 영상은 최대 20개까지 연결할 수 있어요.")
+    fingerprint = hashlib.sha256("|".join(ids).encode()).hexdigest()
+    if story.get("assembled_video_url") and story.get("assembled_video_fingerprint") == fingerprint:
+        return {"video_url": story["assembled_video_url"]}
+    clips = []
+    total_size = 0
+    for file_id in ids:
+        response = await stream_gridfs_file(file_id, request)
+        if isinstance(response, StreamingResponse):
+            parts = []
+            async for chunk in response.body_iterator:
+                total_size += len(chunk)
+                if total_size > 150_000_000:
+                    raise HTTPException(status_code=413, detail="장면 영상의 전체 크기가 너무 커요.")
+                parts.append(chunk)
+            data = b"".join(parts)
+        else:
+            data = response.body
+            total_size += len(data)
+        if len(data) > 30_000_000 or total_size > 150_000_000:
+            raise HTTPException(status_code=413, detail="장면 영상이 너무 커요.")
+        clips.append(data)
+    try:
+        video = await asyncio.to_thread(assemble_scene_videos, clips)
+    except Exception as error:
+        logger.warning("Journey video assembly failed: %s", type(error).__name__)
+        raise HTTPException(status_code=503, detail="동화 영상을 이어 붙이지 못했어요.") from error
+    saved = await upload_generated_media_file(content=video, content_type="video/mp4", media_kind="video",
+        story_id=story_id, owner_user_id=authenticated_user_id(request), provider="journey-assembly")
+    url = f"/api/stories/{story_id}/journey-video?v={saved['file_id']}"
+    result = await stories_collection.update_one({"_id": story["_id"], "scenes": scenes}, {"$set": {
+        "assembled_video_file_id": saved["file_id"], "assembled_video_url": url,
+        "assembled_video_storage": "indexed", "assembled_video_fingerprint": fingerprint,
+        "assembled_video_status": "completed", "assembled_video_error": None,
+        "assembled_video_completed_at": datetime.utcnow(), "assembled_video_updated_at": datetime.utcnow()}})
+    if not result.matched_count:
+        object_id = ObjectId(saved["file_id"])
+        record = await r2_media_index_collection.find_one({"_id": object_id})
+        if record:
+            await r2_storage.delete(record["key"])
+            await r2_media_index_collection.delete_one({"_id": object_id})
+        else:
+            await media_files_bucket.delete(object_id)
+        raise HTTPException(status_code=409, detail="장면이 변경됐어요. 다시 시도해 주세요.")
+    return {"video_url": url}
+
+
 @app.get("/api/media/health", response_description="Media queue health")
 async def media_health(request: Request):
-    provider_config = get_hf_media_config()
+    provider_config = await checked_media_provider_readiness()
+    integrated = provider_config["mode"] == "integrated_server"
+    nvidia_api = provider_config["mode"] == "nvidia_build_api"
+    if integrated or (nvidia_api and cosmos_selected()):
+        video_status = await checked_video_provider_readiness()
+        provider_config["video"] = video_status
+        provider_config["video_provider"] = video_status["provider"]
+        provider_config["video_model"] = video_status["model"]
+        provider_config["video_supported"] = True
+        provider_config["video_requires_external_api"] = True
+        if integrated:
+            provider_config["provider"] = "integrated-server"
     auth = getattr(request.state, "auth", None) or {}
     queue_owner_filter = (
         {} if is_admin_account_id(auth.get("account_id"))
         else {"owner_user_id": authenticated_user_id(request)}
     )
     pending_count = await media_jobs_collection.count_documents(
-        {**queue_owner_filter, "status": {"$in": ["pending", "pending_cloudflare"]}}
+        {**queue_owner_filter, "status": "pending"}
     )
     running_count = await media_jobs_collection.count_documents(
         {**queue_owner_filter, "status": "running"}
@@ -4955,12 +7038,18 @@ async def media_health(request: Request):
 
     return {
         "status": "ok",
-        "mode": "backend_hf_provider",
+        "mode": provider_config["mode"],
         "provider": provider_config,
         "worker": {
             "id": MEDIA_GENERATION_WORKER_ID,
             "running": bool(media_generation_worker_task and not media_generation_worker_task.done()),
             "stale_seconds": MEDIA_JOB_STALE_SECONDS,
+        },
+        "journey_video_worker": {
+            "running": bool(journey_video_worker_task and not journey_video_worker_task.done()),
+            "interval_seconds": JOURNEY_VIDEO_WORKER_INTERVAL_SECONDS,
+            "max_attempts": JOURNEY_VIDEO_MAX_ATTEMPTS,
+            "stale_seconds": JOURNEY_VIDEO_STALE_SECONDS,
         },
         "queue": {
             "pending": pending_count,
@@ -5020,6 +7109,7 @@ async def create_scene_media_job(
         character_key=payload.character_key,
         scene_contract=payload.scene_contract,
         include_video=payload.include_video,
+        force_regenerate=payload.force_regenerate,
         width=payload.width,
         height=payload.height,
         flux_steps=payload.flux_steps,
@@ -5304,6 +7394,7 @@ def serialize_comment(comment: dict):
         "id": str(comment.get("_id", "")),
         "author_name": comment.get("author_name", "?숉솕 移쒓뎄"),
         "author_account_id": comment.get("author_account_id"),
+        "author_profile_image_url": comment.get("author_profile_image_url"),
         "content": (
             "관리자에 의해 숨겨진 댓글입니다."
             if is_hidden
@@ -5315,7 +7406,7 @@ def serialize_comment(comment: dict):
     }
 
 
-def serialize_post(post: dict):
+def serialize_post(post: dict, *, is_scrapped: bool = False):
     comments = post.get("comments", [])
     sorted_comments = sorted(
         comments,
@@ -5325,6 +7416,7 @@ def serialize_post(post: dict):
         "id": str(post["_id"]),
         "author_name": post.get("author_name", "?숉솕 移쒓뎄"),
         "author_account_id": post.get("author_account_id"),
+        "author_profile_image_url": post.get("author_profile_image_url"),
         "story_id": str(post["story_id"]) if post.get("story_id") else None,
         "genre": post.get("genre", "?숉솕"),
         "title": post.get("title", "?쒕ぉ ?녿뒗 ?숉솕"),
@@ -5335,12 +7427,437 @@ def serialize_post(post: dict):
         "view_count": post.get("view_count", 0),
         "like_count": post.get("like_count", post.get("likes", 0)),
         "liked_by": post.get("liked_by", []),
+        "is_scrapped": is_scrapped,
         "comments": [serialize_comment(comment) for comment in sorted_comments],
     }
 
 
+async def find_user_by_public_id(public_id: str) -> Optional[dict]:
+    normalized = (public_id or "").strip()
+    if not normalized:
+        return None
+    user = await users_collection.find_one({"account_id": normalized})
+    if user:
+        return user
+    if ObjectId.is_valid(normalized):
+        return await users_collection.find_one({"_id": ObjectId(normalized)})
+    return None
+
+
+def serialize_public_user(user: dict, *, is_me: bool = False) -> dict:
+    return {
+        "id": str(user.get("_id", "")),
+        "user_id": user.get("account_id") or str(user.get("_id", "")),
+        "account_id": user.get("account_id"),
+        "nickname": user.get("nickname") or "동화 친구",
+        "bio": user.get("bio") or "",
+        "profile_image_url": user.get("profile_image_url"),
+        "profileImageUrl": user.get("profile_image_url"),
+        "provider": user.get("provider", "local"),
+        "is_me": is_me,
+    }
+
+
+def serialize_direct_message(message: dict, *, current_account_id: str) -> dict:
+    return {
+        "id": str(message.get("_id", "")),
+        "sender_id": message.get("sender_id"),
+        "sender_name": message.get("sender_name") or "동화 친구",
+        "sender_profile_image_url": message.get("sender_profile_image_url"),
+        "receiver_id": message.get("receiver_id"),
+        "receiver_name": message.get("receiver_name") or "동화 친구",
+        "content": message.get("content", ""),
+        "is_read": bool(message.get("is_read", False)),
+        "read_at": serialize_optional_datetime(message.get("read_at")),
+        "reply_to": str(message["reply_to"]) if message.get("reply_to") else None,
+        "created_at": serialize_optional_datetime(message.get("created_at")),
+        "is_mine": message.get("sender_id") == current_account_id,
+    }
+
+
+@app.get("/api/auth/naver/config")
+async def create_naver_oauth_state():
+    client_id = os.getenv("NAVER_CLIENT_ID", "").strip()
+    redirect_uri = os.getenv("NAVER_REDIRECT_URI", "").strip()
+    if not client_id or not redirect_uri:
+        raise HTTPException(status_code=503, detail="네이버 로그인 환경값이 설정되지 않았습니다.")
+    state = secrets.token_urlsafe(32)
+    expires_at = datetime.utcnow() + timedelta(minutes=10)
+    await naver_oauth_states_collection.insert_one({"state": state, "expires_at": expires_at})
+    authorization_url = "https://nid.naver.com/oauth2.0/authorize?" + urlencode({
+        "response_type": "code",
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "state": state,
+    })
+    return {"authorization_url": authorization_url}
+
+
+@app.post("/api/auth/naver")
+async def login_with_naver(payload: NaverLoginSchema):
+    client_id = os.getenv("NAVER_CLIENT_ID", "").strip()
+    client_secret = os.getenv("NAVER_CLIENT_SECRET", "").strip()
+    redirect_uri = os.getenv("NAVER_REDIRECT_URI", "").strip()
+    if not client_id or not client_secret or not redirect_uri:
+        raise HTTPException(status_code=503, detail="네이버 로그인 환경값이 설정되지 않았습니다.")
+    state = await naver_oauth_states_collection.find_one_and_delete({
+        "state": payload.state,
+        "expires_at": {"$gt": datetime.utcnow()},
+    })
+    if not state:
+        raise HTTPException(status_code=400, detail="네이버 로그인 인증이 만료되었거나 유효하지 않습니다. 다시 시도해 주세요.")
+
+    async with httpx.AsyncClient(timeout=15) as client:
+        token_response = await client.post(
+            "https://nid.naver.com/oauth2.0/token",
+            data={
+                "grant_type": "authorization_code",
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "code": payload.code,
+                "state": payload.state,
+            },
+        )
+        if token_response.status_code != 200:
+            raise HTTPException(status_code=401, detail="네이버 인증 코드를 확인하지 못했습니다.")
+        access_token = token_response.json().get("access_token")
+        if not access_token:
+            raise HTTPException(status_code=401, detail="네이버 인증 토큰이 응답에 없습니다.")
+        profile_response = await client.get(
+            "https://openapi.naver.com/v1/nid/me",
+            headers={"Authorization": f"Bearer {access_token}"},
+        )
+        if profile_response.status_code != 200:
+            raise HTTPException(status_code=401, detail="네이버 사용자 정보를 확인하지 못했습니다.")
+    profile = (profile_response.json().get("response") or {})
+    provider_id = str(profile.get("id") or "").strip()
+    if not provider_id:
+        raise HTTPException(status_code=401, detail="네이버 계정 식별 정보가 없습니다.")
+
+    user = await users_collection.find_one({"provider": "naver", "provider_id": provider_id})
+    if not user:
+        user = await users_collection.find_one({"provider": "naver", "account_id": provider_id})
+    now = datetime.utcnow()
+    nickname = str(profile.get("nickname") or profile.get("name") or "네이버 사용자").strip()[:80]
+    email = normalize_email(profile.get("email"))
+    if user and user.get("account_status") in {"banned", "deleted"}:
+        raise HTTPException(status_code=403, detail="현재 사용할 수 없는 계정입니다.")
+    if not user:
+        user_data = {
+            "account_id": f"naver_{provider_id}",
+            "provider": "naver",
+            "provider_id": provider_id,
+            "social_info": {"provider": "naver", "social_id": provider_id},
+            "nickname": nickname,
+            "email": email,
+            "password": None,
+            "bio": "",
+            "created_at": now,
+            "last_login": now,
+            "account_status": "active",
+            "warning_count": 0,
+            "report_count": 0,
+            "schema_version": 2,
+        }
+        result = await users_collection.insert_one(user_data)
+        user = {**user_data, "_id": result.inserted_id}
+    else:
+        await users_collection.update_one(
+            {"_id": user["_id"]},
+            {"$set": {"last_login": now, "nickname": nickname, "email": email}},
+        )
+        user = {**user, "last_login": now, "nickname": nickname, "email": email}
+    return {
+        **serialize_public_user(user),
+        "message": "네이버 로그인에 성공했습니다.",
+        "access_token": issue_access_token(user),
+        "token_type": "bearer",
+        "email": user.get("email"),
+        "phone": user.get("phone"),
+        "address": user.get("address"),
+    }
+
+
+@app.get("/api/users/me")
+async def get_my_profile(request: Request):
+    user = await authenticated_user_profile(request)
+    return serialize_public_user(user, is_me=True)
+
+
+@app.patch("/api/users/me")
+async def update_my_profile(payload: UserUpdateSchema, request: Request):
+    user = await authenticated_user_profile(request)
+    changes = payload.model_dump(exclude_unset=True)
+    verification_token = changes.pop("email_verification_token", None)
+    if "nickname" in changes:
+        nickname = str(changes["nickname"] or "").strip()
+        if not nickname or len(nickname) > 80:
+            raise HTTPException(status_code=400, detail="닉네임은 1~80자로 입력해 주세요.")
+        changes["nickname"] = nickname
+    if "bio" in changes:
+        changes["bio"] = str(changes["bio"] or "").strip()[:300]
+    if "email" in changes:
+        changes["email"] = normalize_email(changes["email"])
+        if changes["email"] != normalize_email(user.get("email")):
+            await consume_email_verification_token(changes["email"], verification_token)
+    if changes:
+        changes["updated_at"] = datetime.utcnow()
+        await users_collection.update_one({"_id": user["_id"]}, {"$set": changes})
+        user.update(changes)
+    return serialize_public_user(user, is_me=True)
+
+
+@app.post("/api/users/me/image")
+async def upload_my_profile_image(
+    request: Request,
+    profile_image: UploadFile = File(...),
+):
+    user = await authenticated_user_profile(request)
+    content_type = (profile_image.content_type or "").split(";")[0].lower()
+    if content_type not in {"image/jpeg", "image/png", "image/webp"}:
+        raise HTTPException(status_code=415, detail="JPG, PNG, WEBP 이미지 파일만 올릴 수 있습니다.")
+    content = await profile_image.read(5 * 1024 * 1024 + 1)
+    if not content or len(content) > 5 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="프로필 이미지는 5MB 이하로 올려 주세요.")
+    saved = await upload_generated_media_file(
+        content=content,
+        content_type=content_type,
+        media_kind="profile",
+        owner_user_id=str(user["_id"]),
+        provider="user-upload",
+        extra_metadata={"profile_user_id": str(user["_id"])},
+    )
+    await users_collection.update_one(
+        {"_id": user["_id"]},
+        {"$set": {"profile_image_url": saved["url"], "updated_at": datetime.utcnow()}},
+    )
+    account_id = str(user.get("account_id") or "")
+    if account_id:
+        await community_posts_collection.update_many(
+            {"author_account_id": account_id},
+            {"$set": {"author_profile_image_url": saved["url"]}},
+        )
+    return {"profile_image_url": saved["url"], "profileImageUrl": saved["url"]}
+
+
+@app.get("/api/users/{user_id}/profile")
+async def get_public_profile(user_id: str, request: Request):
+    user = await find_user_by_public_id(user_id)
+    if not user or user.get("account_status") == "deleted":
+        raise HTTPException(status_code=404, detail="프로필을 찾을 수 없습니다.")
+    account_id = str(user.get("account_id") or "")
+    posts = await community_posts_collection.find({
+        "author_account_id": account_id,
+        "is_hidden": {"$ne": True},
+    }, {"story_id": 1, "like_count": 1, "likes": 1}).to_list(length=500)
+    public_story_ids = {str(post.get("story_id")) for post in posts if post.get("story_id")}
+    my_account_id = str((getattr(request.state, "auth", None) or {}).get("account_id") or "")
+    return {
+        **serialize_public_user(user, is_me=bool(my_account_id and my_account_id == account_id)),
+        "public_post_count": len(posts),
+        "public_story_count": len(public_story_ids) if public_story_ids else len(posts),
+        "like_count": sum(int(post.get("like_count", post.get("likes", 0)) or 0) for post in posts),
+    }
+
+
+@app.post("/api/community/posts/{post_id}/scrap")
+async def toggle_post_scrap(post_id: str, request: Request):
+    post_object_id = require_object_id(post_id, "post_id")
+    account_id = authenticated_account_id(request)
+    post = await community_posts_collection.find_one({"_id": post_object_id, "is_hidden": {"$ne": True}})
+    if not post:
+        raise HTTPException(status_code=404, detail="게시글을 찾을 수 없습니다.")
+    existing = await post_scraps_collection.find_one({"user_id": account_id, "post_id": post_object_id})
+    if existing:
+        await post_scraps_collection.delete_one({"_id": existing["_id"]})
+        is_scrapped = False
+    else:
+        try:
+            await post_scraps_collection.insert_one({
+                "user_id": account_id,
+                "post_id": post_object_id,
+                "created_at": datetime.utcnow(),
+            })
+            is_scrapped = True
+        except DuplicateKeyError:
+            is_scrapped = True
+    return {"is_scrapped": is_scrapped, "post_id": post_id}
+
+
+@app.get("/api/users/me/scraps")
+async def list_my_scraps(request: Request):
+    account_id = authenticated_account_id(request)
+    scraps = await post_scraps_collection.find({"user_id": account_id}).sort("created_at", -1).to_list(length=500)
+    post_ids = [scrap.get("post_id") for scrap in scraps if scrap.get("post_id")]
+    posts = await community_posts_collection.find({
+        "_id": {"$in": post_ids},
+        "is_hidden": {"$ne": True},
+    }).to_list(length=len(post_ids))
+    posts_by_id = {str(post["_id"]): post for post in posts}
+    items = [
+        serialize_post(posts_by_id[str(scrap["post_id"])], is_scrapped=True)
+        for scrap in scraps
+        if str(scrap.get("post_id")) in posts_by_id
+    ]
+    return {"posts": items}
+
+
+@app.get("/api/users/me/inbox")
+async def get_my_inbox(request: Request, limit: int = 100):
+    user = await authenticated_user_profile(request)
+    account_id = str(user.get("account_id") or "")
+    user_id = str(user.get("_id"))
+    bounded_limit = max(1, min(int(limit), 200))
+    notices = await notices_collection.find({"is_published": True}).sort(
+        [("is_pinned", -1), ("published_at", -1), ("created_at", -1)]
+    ).to_list(length=bounded_limit)
+    seen_at = user.get("warnings_seen_at")
+    items = []
+    for notice in notices:
+        target = notice.get("target", "all")
+        target_users = notice.get("target_users") or notice.get("target_user_ids") or notice.get("user_ids") or []
+        if target not in {None, "", "all"} and account_id not in target_users and user_id not in target_users:
+            continue
+        items.append({"type": "notice", **serialize_notice(notice), "is_read": True})
+    user_ids = [user["_id"], user_id]
+    warnings = await user_warnings_collection.find({
+        "user_id": {"$in": user_ids},
+        "status": {"$in": ["active", "notice", "caution", "final"]},
+    }).sort("created_at", -1).to_list(length=bounded_limit)
+    for warning in warnings:
+        created_at = warning.get("created_at")
+        warning_payload = serialize_warning(warning)
+        warning_payload["created_at"] = serialize_optional_datetime(created_at)
+        warning_payload["expires_at"] = serialize_optional_datetime(warning.get("expires_at"))
+        warning_payload["resolved_at"] = serialize_optional_datetime(warning.get("resolved_at"))
+        items.append({
+            "type": "warning",
+            **warning_payload,
+            "title": "계정 안내",
+            "content": warning.get("reason", "계정 관련 안내가 도착했어요."),
+            "is_read": bool(seen_at and created_at and created_at <= seen_at),
+        })
+    items.sort(key=lambda item: (not (item["type"] == "warning" and not item["is_read"]), item.get("created_at") or ""), reverse=False)
+    items = items[:bounded_limit]
+    return {
+        "items": items,
+        "unread_warning_count": sum(1 for item in items if item["type"] == "warning" and not item["is_read"]),
+    }
+
+
+@app.post("/api/users/me/inbox/read")
+async def mark_my_inbox_read(request: Request):
+    user = await authenticated_user_profile(request)
+    now = datetime.utcnow()
+    await users_collection.update_one({"_id": user["_id"]}, {"$set": {"warnings_seen_at": now}})
+    return {"success": True, "read_at": serialize_optional_datetime(now)}
+
+
+@app.post("/api/messages")
+async def send_direct_message(payload: DirectMessageCreateSchema, request: Request):
+    sender = await authenticated_user_profile(request)
+    sender_id = authenticated_account_id(request)
+    receiver = await find_user_by_public_id(payload.receiver_id)
+    receiver_id = str(receiver.get("account_id") or "") if receiver else ""
+    if not receiver or receiver.get("account_status") == "deleted":
+        raise HTTPException(status_code=404, detail="받는 회원을 찾을 수 없습니다.")
+    if not receiver_id or receiver_id == sender_id:
+        raise HTTPException(status_code=400, detail="자기 자신에게는 쪽지를 보낼 수 없습니다.")
+    reply_to = None
+    if payload.reply_to:
+        reply_to = require_object_id(payload.reply_to, "reply_to")
+        original = await direct_messages_collection.find_one({"_id": reply_to})
+        if not original or original.get("sender_id") != receiver_id or original.get("receiver_id") != sender_id:
+            raise HTTPException(status_code=400, detail="답장할 쪽지를 확인할 수 없습니다.")
+    message = {
+        "sender_id": sender_id,
+        "sender_name": sender.get("nickname") or sender_id,
+        "sender_profile_image_url": sender.get("profile_image_url"),
+        "receiver_id": receiver_id,
+        "receiver_name": receiver.get("nickname") or receiver_id,
+        "content": payload.content.strip(),
+        "is_read": False,
+        "read_at": None,
+        "reply_to": reply_to,
+        "deleted_by_sender": False,
+        "deleted_by_receiver": False,
+        "created_at": datetime.utcnow(),
+    }
+    if not message["content"]:
+        raise HTTPException(status_code=400, detail="쪽지 내용을 입력해 주세요.")
+    result = await direct_messages_collection.insert_one(message)
+    message["_id"] = result.inserted_id
+    return serialize_direct_message(message, current_account_id=sender_id)
+
+
+@app.get("/api/messages")
+async def list_direct_messages(request: Request, box: str = "received", page: int = 1, size: int = 50):
+    account_id = authenticated_account_id(request)
+    if box not in {"received", "sent"}:
+        raise HTTPException(status_code=400, detail="쪽지함 종류가 올바르지 않습니다.")
+    page = max(1, page)
+    size = max(1, min(size, 100))
+    field = "receiver_id" if box == "received" else "sender_id"
+    deleted_field = "deleted_by_receiver" if box == "received" else "deleted_by_sender"
+    query = {field: account_id, deleted_field: {"$ne": True}}
+    total = await direct_messages_collection.count_documents(query)
+    messages = await direct_messages_collection.find(query).sort("created_at", -1).skip((page - 1) * size).limit(size).to_list(length=size)
+    return {
+        "items": [serialize_direct_message(item, current_account_id=account_id) for item in messages],
+        "total": total,
+        "page": page,
+        "size": size,
+    }
+
+
+@app.get("/api/messages/unread-count")
+async def count_unread_direct_messages(request: Request):
+    account_id = authenticated_account_id(request)
+    count = await direct_messages_collection.count_documents({
+        "receiver_id": account_id,
+        "is_read": False,
+        "deleted_by_receiver": {"$ne": True},
+    })
+    return {"unread_count": count, "count": count}
+
+
+@app.get("/api/messages/{message_id}")
+async def get_direct_message(message_id: str, request: Request):
+    message_object_id = require_object_id(message_id, "message_id")
+    account_id = authenticated_account_id(request)
+    message = await direct_messages_collection.find_one({"_id": message_object_id})
+    if not message or account_id not in {message.get("sender_id"), message.get("receiver_id")}:
+        raise HTTPException(status_code=404, detail="쪽지를 찾을 수 없습니다.")
+    deleted_key = "deleted_by_sender" if message.get("sender_id") == account_id else "deleted_by_receiver"
+    if message.get(deleted_key):
+        raise HTTPException(status_code=404, detail="쪽지를 찾을 수 없습니다.")
+    if message.get("receiver_id") == account_id and not message.get("is_read"):
+        now = datetime.utcnow()
+        await direct_messages_collection.update_one(
+            {"_id": message_object_id},
+            {"$set": {"is_read": True, "read_at": now}},
+        )
+        message["is_read"] = True
+        message["read_at"] = now
+    return serialize_direct_message(message, current_account_id=account_id)
+
+
+@app.delete("/api/messages/{message_id}")
+async def delete_direct_message(message_id: str, request: Request):
+    message_object_id = require_object_id(message_id, "message_id")
+    account_id = authenticated_account_id(request)
+    message = await direct_messages_collection.find_one({"_id": message_object_id})
+    if not message or account_id not in {message.get("sender_id"), message.get("receiver_id")}:
+        raise HTTPException(status_code=404, detail="쪽지를 찾을 수 없습니다.")
+    field = "deleted_by_sender" if message.get("sender_id") == account_id else "deleted_by_receiver"
+    await direct_messages_collection.update_one({"_id": message_object_id}, {"$set": {field: True}})
+    if message.get("deleted_by_sender" if field == "deleted_by_receiver" else "deleted_by_receiver"):
+        await direct_messages_collection.delete_one({"_id": message_object_id})
+    return {"success": True}
+
+
 @app.get("/api/community/posts", response_description="而ㅻ??덊떚 寃뚯떆湲 紐⑸줉")
-async def list_community_posts(sort: str = "latest"):
+async def list_community_posts(request: Request, sort: str = "latest"):
     posts = await community_posts_collection.find(
         {"is_hidden": {"$ne": True}}
     ).to_list(length=200)
@@ -5358,7 +7875,14 @@ async def list_community_posts(sort: str = "latest"):
             reverse=True,
         )
 
-    return {"posts": [serialize_post(post) for post in posts]}
+    account_id = str((getattr(request.state, "auth", None) or {}).get("account_id") or "") if request else ""
+    post_ids = [post["_id"] for post in posts]
+    scraps = await post_scraps_collection.find({
+        "user_id": account_id,
+        "post_id": {"$in": post_ids},
+    }).to_list(length=len(post_ids)) if account_id and post_ids else []
+    saved_ids = {str(item.get("post_id")) for item in scraps}
+    return {"posts": [serialize_post(post, is_scrapped=str(post.get("_id")) in saved_ids) for post in posts]}
 
 
 @app.post("/api/community/posts", response_description="?숉솕 寃뚯떆湲 怨듭쑀")
@@ -5367,6 +7891,7 @@ async def create_community_post(post: CommunityPostSchema, request: Request):
     author = await authenticated_user_profile(request)
     post_dict["author_account_id"] = authenticated_account_id(request)
     post_dict["author_name"] = author.get("nickname") or post_dict["author_account_id"]
+    post_dict["author_profile_image_url"] = author.get("profile_image_url")
     if post.story_id:
         if not ObjectId.is_valid(post.story_id):
             raise HTTPException(status_code=400, detail="?좏슚?섏? ?딆? ?숉솕 ID?낅땲??")
@@ -5394,7 +7919,7 @@ async def create_community_post(post: CommunityPostSchema, request: Request):
 
 
 @app.get("/api/community/posts/{post_id}", response_description="寃뚯떆湲 ?곸꽭 議고쉶")
-async def get_community_post(post_id: str):
+async def get_community_post(post_id: str, request: Request):
     if not ObjectId.is_valid(post_id):
         raise HTTPException(status_code=400, detail="?좏슚?섏? ?딆? 寃뚯떆湲 ID?낅땲??")
 
@@ -5407,7 +7932,9 @@ async def get_community_post(post_id: str):
     )
     if not post:
         raise HTTPException(status_code=404, detail="寃뚯떆湲??李얠쓣 ???놁뒿?덈떎.")
-    return serialize_post(post)
+    account_id = str((getattr(request.state, "auth", None) or {}).get("account_id") or "")
+    is_scrapped = bool(account_id and await post_scraps_collection.find_one({"user_id": account_id, "post_id": ObjectId(post_id)}))
+    return serialize_post(post, is_scrapped=is_scrapped)
 
 
 @app.post("/api/community/posts/{post_id}/like", response_description="Like community post")
@@ -5457,6 +7984,7 @@ async def add_community_comment(
     author = await authenticated_user_profile(request)
     comment_dict["author_account_id"] = authenticated_account_id(request)
     comment_dict["author_name"] = author.get("nickname") or comment_dict["author_account_id"]
+    comment_dict["author_profile_image_url"] = author.get("profile_image_url")
     comment_dict["_id"] = ObjectId()
     comment_dict["schema_version"] = 2
     comment_dict["moderation_status"] = "visible"
@@ -5496,8 +8024,35 @@ async def delete_community_post(
     if post.get("author_account_id") != account_id:
         raise HTTPException(status_code=403, detail="??寃뚯떆湲留???젣?????덉뒿?덈떎.")
 
+    deleted_story_id = None
+    if owner.delete_story:
+        raw_story_id = post.get("story_id")
+        if not raw_story_id:
+            raise HTTPException(status_code=409, detail="저장된 동화와 연결된 게시글이 아닙니다.")
+        deleted_story_id = str(raw_story_id)
+        if not ObjectId.is_valid(deleted_story_id):
+            raise HTTPException(status_code=409, detail="연결된 동화 ID가 올바르지 않습니다.")
+        story_object_id = ObjectId(deleted_story_id)
+        story = await stories_collection.find_one({"_id": story_object_id})
+        if not story:
+            raise HTTPException(status_code=404, detail="연결된 저장 동화를 찾을 수 없습니다.")
+        await require_story_owner(deleted_story_id, request)
+        await stories_collection.delete_one({"_id": story_object_id})
+        await vocabularies_collection.delete_many(
+            {"origin_story_id": {"$in": [deleted_story_id, story_object_id]}},
+        )
+        await community_posts_collection.update_many(
+            {"story_id": {"$in": [deleted_story_id, story_object_id]}},
+            {"$unset": {"story_id": ""}},
+        )
+
     await community_posts_collection.delete_one({"_id": post_object_id})
-    return {"message": "寃뚯떆湲????젣?섏뿀?듬땲??", "post_id": post_id}
+    await post_scraps_collection.delete_many({"post_id": post_object_id})
+    return {
+        "message": "게시글을 삭제했습니다.",
+        "post_id": post_id,
+        "deleted_story_id": deleted_story_id,
+    }
 
 
 @app.delete(
@@ -5843,11 +8398,32 @@ async def resolve_admin_report(
     }
 
 
+def visible_notice_query(request: Request) -> dict:
+    auth = getattr(request.state, "auth", None) or {}
+    identifiers = [str(value) for value in (auth.get("account_id"), auth.get("uid")) if value]
+    return {"is_published": True, "$or": [
+        {"target": {"$exists": False}}, {"target": {"$in": [None, "", "all"]}},
+        {"target": "users", "target_user_ids": {"$in": identifiers}},
+    ]}
+
+
+async def validate_notice_recipients(target: str, user_ids: List[str]) -> List[str]:
+    if target == "all":
+        return []
+    ids = list(dict.fromkeys(value.strip() for value in user_ids if value.strip()))
+    if not ids:
+        raise HTTPException(status_code=422, detail="받는 회원을 한 명 이상 입력해 주세요.")
+    users = await users_collection.find({"account_id": {"$in": ids}, "account_status": {"$ne": "deleted"}}, {"account_id": 1}).to_list(length=len(ids))
+    if {u.get("account_id") for u in users} != set(ids):
+        raise HTTPException(status_code=400, detail="존재하지 않거나 탈퇴한 회원 아이디가 있습니다.")
+    return ids
+
+
 @app.get("/api/notices", response_description="Published notices")
-async def list_notices(limit: int = 500):
+async def list_notices(request: Request, limit: int = 500):
     bounded_limit = max(1, min(int(limit), 500))
     notices = await notices_collection.find(
-        {"is_published": True}
+        visible_notice_query(request)
     ).sort(
         [("is_pinned", -1), ("published_at", -1), ("created_at", -1)]
     ).to_list(length=bounded_limit)
@@ -5855,11 +8431,11 @@ async def list_notices(limit: int = 500):
 
 
 @app.get("/api/notices/{notice_id}", response_description="Notice detail")
-async def get_notice(notice_id: str):
+async def get_notice(notice_id: str, request: Request):
     if not ObjectId.is_valid(notice_id):
         raise HTTPException(status_code=400, detail="공지사항 ID가 올바르지 않습니다.")
     notice = await notices_collection.find_one(
-        {"_id": ObjectId(notice_id), "is_published": True}
+        {"_id": ObjectId(notice_id), **visible_notice_query(request)}
     )
     if not notice:
         raise HTTPException(status_code=404, detail="공지사항을 찾을 수 없습니다.")
@@ -5869,12 +8445,15 @@ async def get_notice(notice_id: str):
 @app.post("/api/admin/notices", response_description="Create notice")
 async def create_admin_notice(payload: AdminNoticeCreateSchema):
     await require_admin(payload.account_id)
+    recipients = await validate_notice_recipients(payload.target, payload.user_ids)
     now = datetime.utcnow()
     notice = {
         "title": payload.title.strip(),
         "content": payload.content.strip(),
         "is_pinned": payload.is_pinned,
         "is_published": True,
+        "target": payload.target,
+        "target_user_ids": recipients,
         "author_account_id": payload.account_id.strip(),
         "created_at": now,
         "published_at": now,
@@ -5903,19 +8482,28 @@ async def update_admin_notice(
     if not ObjectId.is_valid(notice_id):
         raise HTTPException(status_code=400, detail="공지사항 ID가 올바르지 않습니다.")
     now = datetime.utcnow()
+    target_changes = {}
+    if payload.target is not None:
+        target_changes = {"target": payload.target, "target_user_ids": await validate_notice_recipients(payload.target, payload.user_ids or [])}
+    update_filter = {"_id": ObjectId(notice_id)}
+    if target_changes:
+        update_filter["email_delivery_status"] = {"$nin": ["queued", "sending"]}
     notice = await notices_collection.find_one_and_update(
-        {"_id": ObjectId(notice_id)},
+        update_filter,
         {
             "$set": {
                 "title": payload.title.strip(),
                 "content": payload.content.strip(),
                 "is_pinned": payload.is_pinned,
+                **target_changes,
                 "updated_at": now,
             }
         },
         return_document=ReturnDocument.AFTER,
     )
     if not notice:
+        if target_changes and await notices_collection.find_one({"_id": ObjectId(notice_id)}):
+            raise HTTPException(status_code=409, detail="메일 발송 중에는 공지 대상을 바꿀 수 없습니다.")
         raise HTTPException(status_code=404, detail="공지사항을 찾을 수 없습니다.")
     return serialize_notice(notice, include_delivery_error=True)
 
@@ -6052,6 +8640,41 @@ async def get_admin_dashboard(account_id: str):
     }
 
 
+@app.patch("/api/admin/users/{user_id}/status")
+async def update_admin_user_status(user_id: str, payload: AdminUserStatusSchema, request: Request):
+    admin_id = authenticated_account_id(request)
+    await require_admin(admin_id)
+    if payload.status not in {"active", "banned"}:
+        raise HTTPException(status_code=422, detail="지원하지 않는 계정 상태입니다.")
+    reason = payload.reason.strip()
+    if len(reason) > 500 or (payload.status == "banned" and not reason):
+        raise HTTPException(status_code=422, detail="정지 사유를 1~500자로 입력해 주세요.")
+    if not ObjectId.is_valid(user_id):
+        raise HTTPException(status_code=400, detail="회원 ID가 올바르지 않습니다.")
+    user = await users_collection.find_one({"_id": ObjectId(user_id)})
+    if not user:
+        raise HTTPException(status_code=404, detail="회원을 찾을 수 없습니다.")
+    if is_admin_account_id(user.get("account_id")) or user.get("role") == "admin":
+        raise HTTPException(status_code=403, detail="관리자 계정의 상태는 변경할 수 없습니다.")
+    if "deleted" in {user.get("account_status"), user.get("status")}:
+        raise HTTPException(status_code=409, detail="탈퇴한 계정의 상태는 변경할 수 없습니다.")
+    changes = {
+        "account_status": payload.status,
+        "status": payload.status,
+        "status_reason": reason if payload.status == "banned" else None,
+        "status_changed_by": admin_id,
+        "status_changed_at": datetime.utcnow(),
+    }
+    result = await users_collection.update_one(
+        {"_id": user["_id"], "account_status": {"$ne": "deleted"}, "status": {"$ne": "deleted"}},
+        {"$set": changes},
+    )
+    if result.matched_count != 1:
+        raise HTTPException(status_code=409, detail="계정 상태가 변경되어 다시 확인해야 합니다.")
+    user.update(changes)
+    return serialize_admin_user(user)
+
+
 @app.delete("/api/admin/users/{user_id}", response_description="愿由ъ옄 ?뚯썝 ??젣")
 async def admin_delete_user(user_id: str, account_id: str):
     await require_admin(account_id)
@@ -6078,6 +8701,18 @@ async def admin_delete_user(user_id: str, account_id: str):
         deleted_by=account_id,
     )
     return {"message": "회원 개인정보 익명화와 탈퇴 처리가 완료되었습니다.", **result}
+
+
+@app.get("/api/admin/stories/{story_id}")
+async def get_admin_story(story_id: str, request: Request):
+    await require_admin(authenticated_account_id(request))
+    if not ObjectId.is_valid(story_id):
+        raise HTTPException(status_code=400, detail="동화 ID가 올바르지 않습니다.")
+    story = await stories_collection.find_one({"_id": ObjectId(story_id)})
+    if not story:
+        raise HTTPException(status_code=404, detail="동화를 찾을 수 없습니다.")
+    serialized = serialize_story(story)
+    return {**serialize_admin_story(story), "scenes": serialized["scenes"]}
 
 
 @app.delete("/api/admin/stories/{story_id}", response_description="愿由ъ옄 ?숉솕 ??젣")
@@ -6144,3 +8779,15 @@ async def admin_update_post_visibility(post_id: str, visibility: AdminVisibility
     if not post:
         raise HTTPException(status_code=404, detail="寃뚯떆湲??李얠쓣 ???놁뒿?덈떎.")
     return serialize_admin_post(post)
+
+
+# Wrap the complete app so CORS headers are also added to responses returned
+# early by authentication middleware (for example, expired-session 401s).
+app = CORSMiddleware(
+    app=app,
+    allow_origins=configured_cors_origins(),
+    allow_origin_regex=r"https?://(localhost|127\.0\.0\.1)(:\d+)?$",
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-Request-ID"],
+)

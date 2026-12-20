@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:audioplayers/audioplayers.dart';
@@ -6,18 +7,28 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:record/record.dart';
 
-import 'main.dart';
+import 'app_theme.dart';
 import 'models/app_state.dart';
 import 'models/story_model.dart';
 import 'services/api_service.dart';
 import 'services/db_service.dart';
+import 'services/minho_story_replay.dart';
+import 'services/local_narration.dart';
 
-enum _VoiceConversationPhase { idle, listening, thinking, speaking }
+enum _VoiceConversationPhase {
+  idle,
+  preparing,
+  listening,
+  stopping,
+  thinking,
+  speaking,
+}
 
 class CharacterChatPage extends StatefulWidget {
   final StorySession story;
+  final Uint8List? speakerWav;
 
-  const CharacterChatPage({super.key, required this.story});
+  const CharacterChatPage({super.key, required this.story, this.speakerWav});
 
   @override
   State<CharacterChatPage> createState() => _CharacterChatPageState();
@@ -47,7 +58,10 @@ class _CharacterChatPageState extends State<CharacterChatPage> {
   bool _isVoiceConversationActive = false;
   bool _voiceSpeechDetected = false;
   bool _isFinishingVoiceTurn = false;
+  bool _isStartingVoiceConversation = false;
+  bool _isStartingVoiceTurn = false;
   bool _resumeListeningAfterReply = false;
+  bool _resumeListeningWhenTurnFinishes = false;
   int _voiceRecordSeconds = 0;
   Timer? _voiceRecordTimer;
   Timer? _voiceSilenceTimer;
@@ -55,6 +69,22 @@ class _CharacterChatPageState extends State<CharacterChatPage> {
   StreamSubscription<void>? _voiceReplyCompletionSubscription;
   _VoiceConversationPhase _voicePhase = _VoiceConversationPhase.idle;
   String? _notice;
+  String? _voiceTurnRequestId;
+  int _demoVoiceGeneration = 0;
+
+  bool get _isMinhoDemo => MinhoStoryReplay.isReplay(widget.story);
+
+  String _minhoPrincessReply() => MinhoStoryReplay.princessAfterEndingReply;
+
+  void _voiceLog(
+    String event,
+    String requestId, [
+    Map<String, Object?> fields = const {},
+  ]) {
+    debugPrint(
+      '[stt] ${jsonEncode({'event': event, 'request_id': requestId, ...fields})}',
+    );
+  }
 
   @override
   void initState() {
@@ -67,6 +97,8 @@ class _CharacterChatPageState extends State<CharacterChatPage> {
 
   @override
   void dispose() {
+    _demoVoiceGeneration++;
+    if (_isMinhoDemo) stopLocalNarration();
     _messageController.dispose();
     _messageScrollController.dispose();
     _voiceRecordTimer?.cancel();
@@ -86,15 +118,21 @@ class _CharacterChatPageState extends State<CharacterChatPage> {
 
     List<StoryCharacter> characters;
     try {
-      if (forceFallback || widget.story.storyId.startsWith('mock_')) {
+      if (_isMinhoDemo ||
+          (!forceFallback &&
+              !widget.story.storyId.startsWith('mock_') &&
+              _charactersFromStoryCast(widget.story).isNotEmpty)) {
+        characters = _charactersFromStoryCast(widget.story);
+      } else if (forceFallback || widget.story.storyId.startsWith('mock_')) {
         throw const _UseLocalCharacters();
+      } else {
+        characters = await ApiService.discoverStoryCharacters(
+          storyId: widget.story.storyId,
+          storyTitle: widget.story.initialPrompt,
+          storyText: widget.story.fullStoryText,
+          age: widget.story.age,
+        ).timeout(const Duration(seconds: 30));
       }
-      characters = await ApiService.discoverStoryCharacters(
-        storyId: widget.story.storyId,
-        storyTitle: widget.story.initialPrompt,
-        storyText: widget.story.fullStoryText,
-        age: widget.story.age,
-      );
     } on _UseLocalCharacters {
       characters = _fallbackCharacters(widget.story);
       _notice = '임시 동화의 등장인물로 대화를 준비했어요.';
@@ -102,6 +140,28 @@ class _CharacterChatPageState extends State<CharacterChatPage> {
       characters = _fallbackCharacters(widget.story);
       _notice = 'AI 서버에 연결하지 못해 동화 본문에서 찾은 캐릭터를 보여드려요.';
     }
+
+    characters = _mergeStoryCast(characters, widget.story);
+    characters = characters
+        .map((character) {
+          if (character.gender != 'unknown') return character;
+          final inferred = _inferCharacterGender(
+            character.name,
+            character.role,
+            widget.story.fullStoryText,
+            widget.story,
+          );
+          if (inferred == 'unknown') return character;
+          return StoryCharacter(
+            name: character.name,
+            role: character.role,
+            personality: character.personality,
+            greeting: character.greeting,
+            avatarEmoji: character.avatarEmoji,
+            gender: inferred,
+          );
+        })
+        .toList(growable: false);
 
     if (!mounted) return;
     setState(() {
@@ -113,6 +173,59 @@ class _CharacterChatPageState extends State<CharacterChatPage> {
     });
     _scrollToLatest();
   }
+
+  List<StoryCharacter> _charactersFromStoryCast(StorySession story) {
+    return story.effectiveStoryCast
+        .where((member) => member.name.trim().isNotEmpty)
+        .map((member) {
+          final name = member.profileName?.trim().isNotEmpty == true
+              ? member.profileName!.trim()
+              : member.name.trim();
+          final role = _roleFor(
+            name,
+            story.fullStoryText,
+            isFirst: member.role == 'hero',
+          );
+          return StoryCharacter(
+            name: name,
+            role: role,
+            personality: member.sourceDescription?.trim().isNotEmpty == true
+                ? member.sourceDescription!.trim()
+                : '이야기 속에서 중요한 역할을 하는 친구예요.',
+            greeting: '안녕! 나는 $name이야. 우리 동화에서 궁금한 걸 물어봐.',
+            avatarEmoji: _emojiFor(name, role),
+            gender: _inferCharacterGender(
+              name,
+              role,
+              story.fullStoryText,
+              story,
+            ),
+          );
+        })
+        .toList(growable: false);
+  }
+
+  List<StoryCharacter> _mergeStoryCast(
+    List<StoryCharacter> discovered,
+    StorySession story,
+  ) {
+    final result = [...discovered];
+    for (final castCharacter in _charactersFromStoryCast(story)) {
+      final castName = _normalizeCharacterName(castCharacter.name);
+      final alreadyIncluded = result.any((character) {
+        final name = _normalizeCharacterName(character.name);
+        return name == castName ||
+            (name.length >= 2 &&
+                castName.length >= 2 &&
+                (name.contains(castName) || castName.contains(name)));
+      });
+      if (!alreadyIncluded) result.add(castCharacter);
+    }
+    return result;
+  }
+
+  String _normalizeCharacterName(String name) =>
+      name.replaceAll(RegExp(r'\s+'), '').toLowerCase();
 
   void _ensureConversation(StoryCharacter character) {
     _conversations.putIfAbsent(
@@ -128,7 +241,7 @@ class _CharacterChatPageState extends State<CharacterChatPage> {
     );
     _suggestions.putIfAbsent(
       character.name,
-      () => List<String>.from(_initialSuggestions),
+      () => _isMinhoDemo ? <String>[] : List<String>.from(_initialSuggestions),
     );
   }
 
@@ -162,16 +275,24 @@ class _CharacterChatPageState extends State<CharacterChatPage> {
 
     CharacterChatReply result;
     try {
-      result = await ApiService.chatWithStoryCharacter(
-        storyId: widget.story.storyId,
-        storyTitle: widget.story.initialPrompt,
-        storyText: widget.story.fullStoryText,
-        age: widget.story.age,
-        userName: context.read<AppState>().currentDisplayName,
-        character: character,
-        messages: List<CharacterChatMessage>.from(conversation),
-        userMessage: message,
-      );
+      if (_isMinhoDemo) {
+        await Future<void>.delayed(const Duration(seconds: 10));
+        result = CharacterChatReply(
+          reply: _minhoPrincessReply(),
+          suggestedReplies: const [],
+        );
+      } else {
+        result = await ApiService.chatWithStoryCharacter(
+          storyId: widget.story.storyId,
+          storyTitle: widget.story.initialPrompt,
+          storyText: widget.story.fullStoryText,
+          age: widget.story.age,
+          userName: context.read<AppState>().currentDisplayName,
+          character: character,
+          messages: List<CharacterChatMessage>.from(conversation),
+          userMessage: message,
+        );
+      }
     } catch (_) {
       result = _fallbackReply(character, message);
       _notice = '서버 답장을 받지 못해 캐릭터의 임시 답변을 보여드려요.';
@@ -184,7 +305,9 @@ class _CharacterChatPageState extends State<CharacterChatPage> {
       );
       _suggestions[character.name] = result.suggestedReplies.isNotEmpty
           ? result.suggestedReplies
-          : List<String>.from(_initialSuggestions);
+          : (_isMinhoDemo
+                ? <String>[]
+                : List<String>.from(_initialSuggestions));
       _isSending = false;
     });
     _scrollToLatest();
@@ -235,8 +358,63 @@ class _CharacterChatPageState extends State<CharacterChatPage> {
   }
 
   Future<void> _beginVoiceConversation() async {
-    if (_isSending || _isTranscribingVoice) return;
+    if (_isSending ||
+        _isTranscribingVoice ||
+        _isFinishingVoiceTurn ||
+        _isStartingVoiceConversation ||
+        _isStartingVoiceTurn) {
+      return;
+    }
+    _isStartingVoiceConversation = true;
     try {
+      if (_isMinhoDemo) {
+        final generation = ++_demoVoiceGeneration;
+        setState(() {
+          _isVoiceConversationActive = true;
+          _voicePhase = _VoiceConversationPhase.preparing;
+          _notice = '음성 대화를 준비하고 있어요.';
+        });
+        if (!await _waitForMinhoVoicePhase(
+          generation,
+          _VoiceConversationPhase.preparing,
+          '음성 대화를 준비하고 있어요.',
+          MinhoStoryReplay.voicePreparationDelay,
+        )) {
+          return;
+        }
+        if (!await _waitForMinhoVoicePhase(
+          generation,
+          _VoiceConversationPhase.listening,
+          '듣고 있어요.',
+          MinhoStoryReplay.voiceListeningDelay,
+        )) {
+          return;
+        }
+        if (!await _waitForMinhoVoicePhase(
+          generation,
+          _VoiceConversationPhase.thinking,
+          '엔딩 이후 이야기를 바탕으로 답변을 준비하고 있어요.',
+          MinhoStoryReplay.voiceThinkingDelay,
+        )) {
+          return;
+        }
+        final reply = _minhoPrincessReply();
+        setState(() {
+          _voicePhase = _VoiceConversationPhase.speaking;
+          _notice = reply;
+        });
+        final spoken = await speakLocally(reply);
+        if (!mounted ||
+            !_isVoiceConversationActive ||
+            generation != _demoVoiceGeneration) {
+          return;
+        }
+        setState(() {
+          _voicePhase = _VoiceConversationPhase.idle;
+          _notice = spoken ? '준비된 답변을 모두 들었어요.' : '브라우저 음성을 사용할 수 없어요. $reply';
+        });
+        return;
+      }
       if (!await _voiceRecorder.hasPermission()) {
         throw Exception('마이크 권한이 필요해요. 브라우저 또는 기기 설정에서 허용해 주세요.');
       }
@@ -244,8 +422,8 @@ class _CharacterChatPageState extends State<CharacterChatPage> {
       if (!mounted) return;
       setState(() {
         _isVoiceConversationActive = true;
-        _voicePhase = _VoiceConversationPhase.listening;
-        _notice = '음성 대화를 시작했어요. 말하면 자동으로 보내 드려요.';
+        _voicePhase = _VoiceConversationPhase.idle;
+        _notice = '마이크를 준비하고 있어요.';
       });
       unawaited(_warmUpVoiceServices());
       await _startListeningForVoiceTurn();
@@ -256,7 +434,30 @@ class _CharacterChatPageState extends State<CharacterChatPage> {
         _voicePhase = _VoiceConversationPhase.idle;
         _notice = '음성 대화를 시작하지 못했어요: $error';
       });
+    } finally {
+      _isStartingVoiceConversation = false;
     }
+  }
+
+  Future<bool> _waitForMinhoVoicePhase(
+    int generation,
+    _VoiceConversationPhase phase,
+    String notice,
+    Duration duration,
+  ) async {
+    if (!mounted ||
+        !_isVoiceConversationActive ||
+        generation != _demoVoiceGeneration) {
+      return false;
+    }
+    setState(() {
+      _voicePhase = phase;
+      _notice = notice;
+    });
+    await Future<void>.delayed(duration);
+    return mounted &&
+        _isVoiceConversationActive &&
+        generation == _demoVoiceGeneration;
   }
 
   Future<void> _warmUpVoiceServices() async {
@@ -274,9 +475,17 @@ class _CharacterChatPageState extends State<CharacterChatPage> {
     if (!_isVoiceConversationActive ||
         _isRecordingVoice ||
         _isFinishingVoiceTurn ||
+        _isStartingVoiceTurn ||
+        _isTranscribingVoice ||
+        _isSending ||
+        _voicePhase != _VoiceConversationPhase.idle ||
         !mounted) {
       return;
     }
+    _isStartingVoiceTurn = true;
+    final requestId = ApiService.newRequestId();
+    _voiceTurnRequestId = requestId;
+    _voiceLog('capture_start_requested', requestId);
     try {
       _voicePcm.clear();
       _voiceSpeechDetected = false;
@@ -291,11 +500,18 @@ class _CharacterChatPageState extends State<CharacterChatPage> {
           numChannels: 1,
         ),
       );
+      if (!mounted || !_isVoiceConversationActive) {
+        await _voiceRecorder.stop();
+        return;
+      }
       _voiceRecordingSubscription = stream.listen(
         _handleVoiceChunk,
-        onError: (_) => unawaited(
-          _endVoiceConversation(notice: '마이크 입력이 끊겨 음성 대화를 종료했어요.'),
-        ),
+        onError: (Object error, StackTrace stackTrace) {
+          _voiceLog('capture_stream_error', requestId, {
+            'error_type': error.runtimeType.toString(),
+          });
+          unawaited(_endVoiceConversation(notice: '마이크 입력이 끊겨 음성 대화를 종료했어요.'));
+        },
       );
       _voiceRecordTimer?.cancel();
       _voiceRecordTimer = Timer.periodic(const Duration(seconds: 1), (_) {
@@ -304,6 +520,11 @@ class _CharacterChatPageState extends State<CharacterChatPage> {
           if (_voiceSpeechDetected) {
             unawaited(_finishVoiceTurn());
           } else {
+            _voiceLog('capture_timeout_no_speech', requestId, {
+              'audio_bytes': _voicePcm.length,
+              'recording_duration_ms': (_voicePcm.length * 1000 / (24000 * 2))
+                  .round(),
+            });
             unawaited(
               _endVoiceConversation(
                 notice: '말소리를 듣지 못해 음성 대화를 마쳤어요. 다시 눌러 시작할 수 있어요.',
@@ -325,15 +546,36 @@ class _CharacterChatPageState extends State<CharacterChatPage> {
         _voicePhase = _VoiceConversationPhase.listening;
         _notice = '듣고 있어요. 편하게 말씀해 주세요.';
       });
+      _voiceLog('capture_started', requestId, {
+        'sample_rate_hz': 24000,
+        'channels': 1,
+        'encoding': 'pcm16',
+      });
     } catch (error) {
+      _voiceLog('capture_start_error', requestId, {
+        'error_type': error.runtimeType.toString(),
+      });
       await _endVoiceConversation(notice: '마이크를 다시 시작하지 못했어요: $error');
+    } finally {
+      _isStartingVoiceTurn = false;
     }
   }
 
   void _handleVoiceChunk(Uint8List chunk) {
-    if (!_isRecordingVoice || _isFinishingVoiceTurn) return;
+    if (!_isRecordingVoice ||
+        _isFinishingVoiceTurn ||
+        _voicePhase != _VoiceConversationPhase.listening) {
+      return;
+    }
     _voicePcm.add(chunk);
     if (_hasSpeechEnergy(chunk)) {
+      if (!_voiceSpeechDetected) {
+        final requestId = _voiceTurnRequestId ?? ApiService.newRequestId();
+        _voiceTurnRequestId = requestId;
+        _voiceLog('speech_energy_detected', requestId, {
+          'first_chunk_bytes': chunk.length,
+        });
+      }
       _voiceSpeechDetected = true;
       _voiceSilenceTimer?.cancel();
       _voiceSilenceTimer = null;
@@ -363,18 +605,44 @@ class _CharacterChatPageState extends State<CharacterChatPage> {
   Future<void> _finishVoiceTurn() async {
     if (!_isRecordingVoice || _isFinishingVoiceTurn) return;
     _isFinishingVoiceTurn = true;
+    final requestId = _voiceTurnRequestId ?? ApiService.newRequestId();
+    _voiceTurnRequestId = requestId;
+    final turnTimer = Stopwatch()..start();
+    var failureStage = 'stop_recorder';
+    if (mounted && _isVoiceConversationActive) {
+      setState(() {
+        _isRecordingVoice = false;
+        _voicePhase = _VoiceConversationPhase.stopping;
+        _notice = '마이크를 끄고 답변을 준비하고 있어요.';
+      });
+    }
     var resumeListening = false;
     _voiceRecordTimer?.cancel();
     _voiceRecordTimer = null;
     _voiceSilenceTimer?.cancel();
     _voiceSilenceTimer = null;
+    var microphoneStopped = false;
     try {
       await _voiceRecorder.stop();
+      microphoneStopped = true;
       await _voiceRecordingSubscription?.cancel();
       _voiceRecordingSubscription = null;
       final pcm = _voicePcm.takeBytes();
+      final recordingDurationMs = (pcm.length * 1000 / (24000 * 2)).round();
+      _voiceLog('capture_stopped', requestId, {
+        'audio_bytes': pcm.length,
+        'recording_duration_ms': recordingDurationMs,
+        'speech_detected': _voiceSpeechDetected,
+      });
+      if (!mounted || !_isVoiceConversationActive) return;
       const minimumBytes = 24000;
       if (!_voiceSpeechDetected || pcm.length < minimumBytes) {
+        _voiceLog('capture_rejected', requestId, {
+          'reason': !_voiceSpeechDetected ? 'speech_not_detected' : 'too_short',
+          'audio_bytes': pcm.length,
+          'minimum_bytes': minimumBytes,
+          'recording_duration_ms': recordingDurationMs,
+        });
         if (mounted && _isVoiceConversationActive) {
           setState(() {
             _isRecordingVoice = false;
@@ -392,21 +660,55 @@ class _CharacterChatPageState extends State<CharacterChatPage> {
         _voicePhase = _VoiceConversationPhase.thinking;
         _notice = '말한 내용을 이해하고 있어요...';
       });
-      final transcript = await ApiService.transcribeKoreanSpeech(wav);
+      failureStage = 'stt_request';
+      final transcript = await ApiService.transcribeKoreanSpeech(
+        wav,
+        requestId: requestId,
+        recordingDurationMs: recordingDurationMs,
+      );
+      _voiceLog('transcript_received', requestId, {
+        'transcript_present': transcript.trim().isNotEmpty,
+        'transcript_chars': transcript.trim().length,
+        'duration_ms': turnTimer.elapsedMilliseconds,
+      });
       if (!mounted || !_isVoiceConversationActive) return;
       setState(() => _notice = '“$transcript”라고 말했어요. 캐릭터가 답하는 중이에요...');
+      failureStage = 'character_reply';
       final reply = await _sendMessage(transcript);
       if (reply == null || !mounted || !_isVoiceConversationActive) return;
+      setState(() => _notice = '답변을 음성으로 만들고 있어요...');
+      failureStage = 'voice_synthesis';
+      final voiceGender = _selectedCharacter?.gender == 'male'
+          ? 'male'
+          : 'female';
+      final audio = await DbService.synthesizeNarration(
+        reply,
+        speakerWav: widget.speakerWav,
+        voiceGender: voiceGender,
+      );
+      if (!mounted || !_isVoiceConversationActive) return;
       setState(() {
         _voicePhase = _VoiceConversationPhase.speaking;
         _resumeListeningAfterReply = true;
-        _notice = '캐릭터가 내 목소리로 답하고 있어요...';
+        _notice = '캐릭터가 답하고 있어요. 답변이 끝나면 다시 들을게요.';
       });
-      final audio = await DbService.synthesizeNarration(reply, speakerWav: wav);
-      if (!mounted || !_isVoiceConversationActive) return;
+      failureStage = 'voice_playback';
       await _voiceReplyPlayer.play(BytesSource(audio));
     } catch (error) {
+      _voiceLog('voice_turn_error', requestId, {
+        'stage': failureStage,
+        'duration_ms': turnTimer.elapsedMilliseconds,
+        'error_type': error.runtimeType.toString(),
+        'auto_relisten_expected': microphoneStopped,
+      });
       if (!mounted) return;
+      _resumeListeningAfterReply = false;
+      if (!microphoneStopped) {
+        await _endVoiceConversation(
+          notice: '마이크를 중지하지 못해 음성 대화를 종료했어요: $error',
+        );
+        return;
+      }
       setState(() => _notice = '음성 대화 오류: $error');
       if (_isVoiceConversationActive) {
         resumeListening = true;
@@ -414,7 +716,14 @@ class _CharacterChatPageState extends State<CharacterChatPage> {
     } finally {
       _isFinishingVoiceTurn = false;
       if (mounted) setState(() => _isTranscribingVoice = false);
-      if (resumeListening && _isVoiceConversationActive) {
+      if ((resumeListening || _resumeListeningWhenTurnFinishes) &&
+          _isVoiceConversationActive) {
+        _voiceLog('auto_relisten', requestId, {
+          'after_stage': failureStage,
+          'turn_duration_ms': turnTimer.elapsedMilliseconds,
+        });
+        _resumeListeningWhenTurnFinishes = false;
+        setState(() => _voicePhase = _VoiceConversationPhase.idle);
         unawaited(_startListeningForVoiceTurn());
       }
     }
@@ -423,12 +732,27 @@ class _CharacterChatPageState extends State<CharacterChatPage> {
   void _resumeVoiceListeningAfterReply() {
     if (!_isVoiceConversationActive || !_resumeListeningAfterReply) return;
     _resumeListeningAfterReply = false;
+    if (_isFinishingVoiceTurn) {
+      _resumeListeningWhenTurnFinishes = true;
+      return;
+    }
+    if (mounted) setState(() => _voicePhase = _VoiceConversationPhase.idle);
     unawaited(_startListeningForVoiceTurn());
   }
 
   Future<void> _endVoiceConversation({String? notice}) async {
+    _demoVoiceGeneration++;
+    if (_isMinhoDemo) stopLocalNarration();
+    if (_isRecordingVoice && _voiceTurnRequestId != null) {
+      _voiceLog('capture_cancelled', _voiceTurnRequestId!, {
+        'audio_bytes': _voicePcm.length,
+        'recording_duration_ms': (_voicePcm.length * 1000 / (24000 * 2))
+            .round(),
+      });
+    }
     _isVoiceConversationActive = false;
     _resumeListeningAfterReply = false;
+    _resumeListeningWhenTurnFinishes = false;
     _voiceRecordTimer?.cancel();
     _voiceRecordTimer = null;
     _voiceSilenceTimer?.cancel();
@@ -443,7 +767,7 @@ class _CharacterChatPageState extends State<CharacterChatPage> {
     if (!mounted) return;
     setState(() {
       _isRecordingVoice = false;
-      _isTranscribingVoice = false;
+      _isTranscribingVoice = _isFinishingVoiceTurn;
       _voicePhase = _VoiceConversationPhase.idle;
       _notice = notice ?? '음성 대화를 마쳤어요.';
     });
@@ -505,7 +829,7 @@ class _CharacterChatPageState extends State<CharacterChatPage> {
   Widget build(BuildContext context) {
     final character = _selectedCharacter;
     return Scaffold(
-      backgroundColor: AppColors.bg,
+      backgroundColor: AppColors.pageBackground,
       appBar: _isVoiceConversationActive
           ? null
           : AppBar(
@@ -568,6 +892,7 @@ class _CharacterChatPageState extends State<CharacterChatPage> {
                 phase: _voicePhase,
                 status: _notice,
                 onEnd: _toggleVoiceConversation,
+                demo: _isMinhoDemo,
               ),
             ),
         ],
@@ -581,7 +906,7 @@ class _CharacterChatPageState extends State<CharacterChatPage> {
         margin: const EdgeInsets.all(24),
         padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 26),
         decoration: BoxDecoration(
-          color: AppColors.card.withValues(alpha: 0.94),
+          color: AppColors.pageSurface.withValues(alpha: 0.96),
           borderRadius: BorderRadius.circular(24),
           border: Border.all(color: AppColors.border),
         ),
@@ -607,7 +932,7 @@ class _CharacterChatPageState extends State<CharacterChatPage> {
     return Container(
       padding: const EdgeInsets.fromLTRB(18, 14, 18, 12),
       decoration: BoxDecoration(
-        color: AppColors.bg2.withValues(alpha: 0.92),
+        color: AppColors.pageInput.withValues(alpha: 0.96),
         border: const Border(bottom: BorderSide(color: AppColors.border)),
       ),
       child: Column(
@@ -664,7 +989,7 @@ class _CharacterChatPageState extends State<CharacterChatPage> {
                     end: Alignment.bottomRight,
                   )
                 : null,
-            color: selected ? null : AppColors.card,
+            color: selected ? null : AppColors.pageSurface,
             borderRadius: BorderRadius.circular(18),
             border: Border.all(
               color: selected ? AppColors.p300 : Colors.white12,
@@ -961,8 +1286,12 @@ class _CharacterChatPageState extends State<CharacterChatPage> {
 
   String get _voicePhaseLabel {
     switch (_voicePhase) {
+      case _VoiceConversationPhase.preparing:
+        return '음성 대화를 준비하고 있어요';
       case _VoiceConversationPhase.listening:
         return '듣고 있어요';
+      case _VoiceConversationPhase.stopping:
+        return '마이크를 끄고 있어요';
       case _VoiceConversationPhase.thinking:
         return '말을 이해하고 답을 생각하고 있어요';
       case _VoiceConversationPhase.speaking:
@@ -974,8 +1303,12 @@ class _CharacterChatPageState extends State<CharacterChatPage> {
 
   IconData get _voicePhaseIcon {
     switch (_voicePhase) {
+      case _VoiceConversationPhase.preparing:
+        return Icons.hourglass_top_rounded;
       case _VoiceConversationPhase.listening:
         return Icons.graphic_eq_rounded;
+      case _VoiceConversationPhase.stopping:
+        return Icons.mic_off_rounded;
       case _VoiceConversationPhase.thinking:
         return Icons.auto_awesome_rounded;
       case _VoiceConversationPhase.speaking:
@@ -990,7 +1323,7 @@ class _CharacterChatPageState extends State<CharacterChatPage> {
     return Container(
       padding: const EdgeInsets.fromLTRB(14, 10, 14, 14),
       decoration: BoxDecoration(
-        color: AppColors.bg2.withValues(alpha: 0.98),
+        color: AppColors.pageInput.withValues(alpha: 0.98),
         border: const Border(top: BorderSide(color: AppColors.border)),
         boxShadow: const [
           BoxShadow(
@@ -1002,41 +1335,43 @@ class _CharacterChatPageState extends State<CharacterChatPage> {
       ),
       child: Column(
         children: [
-          SizedBox(
-            height: 34,
-            child: ListView.separated(
-              scrollDirection: Axis.horizontal,
-              itemCount: suggestions.length,
-              separatorBuilder: (_, _) => const SizedBox(width: 7),
-              itemBuilder: (context, index) {
-                final suggestion = suggestions[index];
-                return ActionChip(
-                  onPressed: _isSending || _isVoiceConversationActive
-                      ? null
-                      : () => _sendMessage(suggestion),
-                  avatar: const Icon(
-                    Icons.auto_awesome_rounded,
-                    color: AppColors.p300,
-                    size: 13,
-                  ),
-                  label: Text(suggestion),
-                  labelStyle: const TextStyle(
-                    color: AppColors.p300,
-                    fontSize: 10,
-                  ),
-                  backgroundColor: const Color(0xFF241B45),
-                  disabledColor: const Color(0xFF19152D),
-                  side: BorderSide(
-                    color: AppColors.p500.withValues(alpha: 0.25),
-                  ),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(999),
-                  ),
-                );
-              },
+          if (suggestions.isNotEmpty) ...[
+            SizedBox(
+              height: 34,
+              child: ListView.separated(
+                scrollDirection: Axis.horizontal,
+                itemCount: suggestions.length,
+                separatorBuilder: (_, _) => const SizedBox(width: 7),
+                itemBuilder: (context, index) {
+                  final suggestion = suggestions[index];
+                  return ActionChip(
+                    onPressed: _isSending || _isVoiceConversationActive
+                        ? null
+                        : () => _sendMessage(suggestion),
+                    avatar: const Icon(
+                      Icons.auto_awesome_rounded,
+                      color: AppColors.p300,
+                      size: 13,
+                    ),
+                    label: Text(suggestion),
+                    labelStyle: const TextStyle(
+                      color: AppColors.p300,
+                      fontSize: 10,
+                    ),
+                    backgroundColor: const Color(0xFF241B45),
+                    disabledColor: const Color(0xFF19152D),
+                    side: BorderSide(
+                      color: AppColors.p500.withValues(alpha: 0.25),
+                    ),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                  );
+                },
+              ),
             ),
-          ),
-          const SizedBox(height: 10),
+            const SizedBox(height: 10),
+          ],
           if (_isVoiceConversationActive) ...[
             Container(
               width: double.infinity,
@@ -1096,18 +1431,25 @@ class _CharacterChatPageState extends State<CharacterChatPage> {
                     ),
                     counterText: '',
                     filled: true,
-                    fillColor: const Color(0xFF17122F),
+                    fillColor: AppColors.pageInput,
                     contentPadding: const EdgeInsets.symmetric(
                       horizontal: 16,
                       vertical: 13,
                     ),
                     border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(17),
-                      borderSide: BorderSide.none,
+                      borderRadius: BorderRadius.circular(18),
+                      borderSide: const BorderSide(color: AppColors.border),
+                    ),
+                    enabledBorder: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(18),
+                      borderSide: const BorderSide(color: AppColors.border),
                     ),
                     focusedBorder: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(17),
-                      borderSide: const BorderSide(color: AppColors.p500),
+                      borderRadius: BorderRadius.circular(18),
+                      borderSide: const BorderSide(
+                        color: AppColors.p400,
+                        width: 1.5,
+                      ),
                     ),
                   ),
                 ),
@@ -1126,7 +1468,7 @@ class _CharacterChatPageState extends State<CharacterChatPage> {
                   backgroundColor: _isVoiceConversationActive
                       ? AppColors.pink
                       : const Color(0xFF2B2352),
-                  disabledBackgroundColor: AppColors.card2,
+                  disabledBackgroundColor: AppColors.pageRaised,
                   minimumSize: const Size(48, 48),
                 ),
                 icon: Icon(
@@ -1144,7 +1486,7 @@ class _CharacterChatPageState extends State<CharacterChatPage> {
                     : () => _sendMessage(),
                 style: IconButton.styleFrom(
                   backgroundColor: AppColors.p600,
-                  disabledBackgroundColor: AppColors.card2,
+                  disabledBackgroundColor: AppColors.pageRaised,
                   minimumSize: const Size(48, 48),
                 ),
                 icon: const Icon(
@@ -1241,8 +1583,72 @@ class _CharacterChatPageState extends State<CharacterChatPage> {
             : '이야기 속 경험을 기억하며 다정하게 이야기해요.',
         greeting: '안녕! 나는 $name이야. 우리 동화에서 궁금했던 장면이 있니?',
         avatarEmoji: _emojiFor(name, role),
+        gender: _inferCharacterGender(name, role, text, story),
       );
     }).toList();
+  }
+
+  String _inferCharacterGender(
+    String name,
+    String role,
+    String storyText,
+    StorySession story,
+  ) {
+    final cast = story.effectiveStoryCast.where(
+      (member) => member.name == name || member.name.contains(name),
+    );
+    final descriptions = <String>[
+      name,
+      role,
+      ...cast.map(
+        (member) => '${member.role} ${member.sourceDescription ?? ''}',
+      ),
+      for (final entry in story.characters.entries)
+        if (entry.value.contains(name)) '${entry.key} ${entry.value}',
+    ];
+    final namePattern = RegExp(RegExp.escape(name));
+    for (final match in namePattern.allMatches(storyText)) {
+      final start = match.start > 24 ? match.start - 24 : 0;
+      final end = match.end + 24 < storyText.length
+          ? match.end + 24
+          : storyText.length;
+      descriptions.add(storyText.substring(start, end));
+      if (descriptions.length >= 12) break;
+    }
+    final evidence = descriptions.join(' ');
+    const femaleCues = [
+      '여주인공',
+      '여자아이',
+      '여학생',
+      '소녀',
+      '공주',
+      '여왕',
+      '그녀',
+      '엄마',
+      '어머니',
+      '누나',
+      '언니',
+      '할머니',
+      '아가씨',
+      '여성',
+    ];
+    const maleCues = [
+      '남주인공',
+      '남자아이',
+      '남학생',
+      '소년',
+      '왕자',
+      '아빠',
+      '아버지',
+      '형',
+      '오빠',
+      '할아버지',
+      '남성',
+    ];
+    final female = femaleCues.any(evidence.contains);
+    final male = maleCues.any(evidence.contains);
+    if (female == male) return 'unknown';
+    return female ? 'female' : 'male';
   }
 
   List<String> _knownCharacterNames(String text) {
@@ -1266,6 +1672,7 @@ class _CharacterChatPageState extends State<CharacterChatPage> {
 
   String _roleFor(String name, String text, {required bool isFirst}) {
     if (name.contains('공주')) return '도움을 기다리던 공주';
+    if (name.contains('왕자')) return '이야기의 왕자';
     if (name.contains('용')) return '이야기의 용';
     if (name.contains('요정')) return '마법을 아는 안내자';
     if (name.contains('여우') || name.contains('친구')) return '함께한 동료';
@@ -1311,12 +1718,14 @@ class _VoiceConversationOverlay extends StatefulWidget {
     required this.phase,
     required this.status,
     required this.onEnd,
+    this.demo = false,
   });
 
   final StoryCharacter character;
   final _VoiceConversationPhase phase;
   final String? status;
   final VoidCallback onEnd;
+  final bool demo;
 
   @override
   State<_VoiceConversationOverlay> createState() =>
@@ -1343,43 +1752,79 @@ class _VoiceConversationOverlayState extends State<_VoiceConversationOverlay>
   }
 
   bool get _isListening => widget.phase == _VoiceConversationPhase.listening;
+  bool get _isPreparing => widget.phase == _VoiceConversationPhase.preparing;
+  bool get _isStopping => widget.phase == _VoiceConversationPhase.stopping;
   bool get _isThinking => widget.phase == _VoiceConversationPhase.thinking;
   bool get _isSpeaking => widget.phase == _VoiceConversationPhase.speaking;
 
   Color get _accent {
-    if (_isListening) return const Color(0xFFFB7185);
-    if (_isSpeaking) return const Color(0xFF64D8CB);
-    return AppColors.p300;
+    if (_isListening) return const Color(0xFF39DDAA);
+    if (_isSpeaking) return const Color(0xFF89ADFF);
+    if (_isPreparing || _isThinking || _isStopping) {
+      return const Color(0xFFFFBD59);
+    }
+    return Colors.white70;
+  }
+
+  Color get _backgroundGlow {
+    if (_isListening) return const Color(0xFF104C42);
+    if (_isSpeaking) return const Color(0xFF203D70);
+    if (_isPreparing || _isThinking || _isStopping) {
+      return const Color(0xFF614012);
+    }
+    return const Color(0xFF252139);
   }
 
   IconData get _phaseIcon {
     if (_isListening) return Icons.mic_rounded;
     if (_isSpeaking) return Icons.record_voice_over_rounded;
-    return Icons.auto_awesome_rounded;
+    if (_isStopping) return Icons.mic_off_rounded;
+    if (_isPreparing || _isThinking) return Icons.hourglass_top_rounded;
+    return Icons.mic_off_rounded;
   }
 
   String get _phaseTitle {
+    if (widget.demo && widget.phase == _VoiceConversationPhase.idle) {
+      return '답변이 끝났어요';
+    }
+    if (_isPreparing) return '음성 대화를 준비하고 있어요';
     if (_isListening) return '듣고 있어요';
     if (_isSpeaking) return '${widget.character.name}가 말하고 있어요';
-    return '${widget.character.name}가 생각하고 있어요';
+    if (_isStopping) return '마이크를 끄고 있어요';
+    if (_isThinking) return '답변을 준비하고 있어요';
+    return '마이크를 준비하고 있어요';
   }
 
   String get _phaseHint {
+    if (widget.demo) {
+      if (_isPreparing) return '잠시 기다리면 듣기 단계로 넘어가요.';
+      if (_isListening) return '';
+      if (_isThinking) return '동화의 엔딩 이후 상황을 바탕으로 답변을 준비하고 있어요.';
+      if (_isSpeaking) return '엔딩 이후 하린 공주님의 이야기를 들려드려요.';
+      return '음성 대화 시연이 끝났어요.';
+    }
     if (_isListening) return '말을 멈추면 자동으로 메시지를 보낼게요.';
-    if (_isSpeaking) return '답변이 끝나면 다시 자동으로 들을게요.';
-    return '동화 속 기억을 떠올려 답을 만들고 있어요.';
+    if (_isSpeaking) return '마이크가 꺼져 있어요. 답변이 끝나면 다시 들을게요.';
+    if (_isStopping) return '마이크가 꺼진 후 답변을 준비할게요.';
+    if (_isThinking) return '마이크가 꺼져 있어요. 잠시만 기다려 주세요.';
+    return '준비가 끝나면 자동으로 들을게요.';
   }
 
   @override
   Widget build(BuildContext context) {
     return Material(
       color: Colors.transparent,
-      child: DecoratedBox(
-        decoration: const BoxDecoration(
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 400),
+        decoration: BoxDecoration(
           gradient: RadialGradient(
-            center: Alignment(0, -0.25),
+            center: const Alignment(0, -0.25),
             radius: 1.2,
-            colors: [Color(0xFF281B50), Color(0xFF100A25), Color(0xFF070411)],
+            colors: [
+              _backgroundGlow,
+              const Color(0xFF100A25),
+              const Color(0xFF070411),
+            ],
           ),
         ),
         child: SafeArea(
@@ -1419,9 +1864,9 @@ class _VoiceConversationOverlayState extends State<_VoiceConversationOverlay>
                             ),
                           ),
                           const SizedBox(height: 2),
-                          const Text(
-                            '음성 대화 중',
-                            style: TextStyle(
+                          Text(
+                            widget.demo ? '음성 대화 시연' : '음성 대화 중',
+                            style: const TextStyle(
                               color: AppColors.gray,
                               fontSize: 11,
                             ),
@@ -1450,6 +1895,41 @@ class _VoiceConversationOverlayState extends State<_VoiceConversationOverlay>
                       mainAxisSize: MainAxisSize.min,
                       children: [
                         _buildPulseCore(),
+                        const SizedBox(height: 12),
+                        AnimatedContainer(
+                          duration: const Duration(milliseconds: 250),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 7,
+                          ),
+                          decoration: BoxDecoration(
+                            color: _accent.withValues(alpha: 0.16),
+                            borderRadius: BorderRadius.circular(999),
+                            border: Border.all(
+                              color: _accent.withValues(alpha: 0.65),
+                            ),
+                          ),
+                          child: Text(
+                            widget.demo
+                                ? (_isPreparing
+                                      ? '시작 준비'
+                                      : (_isListening
+                                            ? '듣기 단계'
+                                            : (_isThinking
+                                                  ? '답변 준비'
+                                                  : (_isSpeaking
+                                                        ? '음성 답변'
+                                                        : '대기'))))
+                                : (_isListening
+                                      ? '마이크 켜짐'
+                                      : (_isStopping ? '마이크 정지 중' : '마이크 꺼짐')),
+                            style: TextStyle(
+                              color: _accent,
+                              fontWeight: FontWeight.w800,
+                              fontSize: 12,
+                            ),
+                          ),
+                        ),
                         const SizedBox(height: 28),
                         AnimatedDefaultTextStyle(
                           duration: const Duration(milliseconds: 240),
@@ -1461,45 +1941,48 @@ class _VoiceConversationOverlayState extends State<_VoiceConversationOverlay>
                           ),
                           child: Text(_phaseTitle, textAlign: TextAlign.center),
                         ),
-                        const SizedBox(height: 10),
-                        Text(
-                          _phaseHint,
-                          textAlign: TextAlign.center,
-                          style: const TextStyle(
-                            color: AppColors.gray,
-                            fontSize: 13,
-                            height: 1.45,
+                        if (_phaseHint.isNotEmpty) ...[
+                          const SizedBox(height: 10),
+                          Text(
+                            _phaseHint,
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(
+                              color: AppColors.gray,
+                              fontSize: 13,
+                              height: 1.45,
+                            ),
                           ),
-                        ),
+                        ],
                         const SizedBox(height: 24),
-                        Container(
-                          width: double.infinity,
-                          constraints: const BoxConstraints(minHeight: 58),
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 16,
-                            vertical: 12,
-                          ),
-                          decoration: BoxDecoration(
-                            color: Colors.white.withValues(alpha: 0.07),
-                            borderRadius: BorderRadius.circular(18),
-                            border: Border.all(color: Colors.white12),
-                          ),
-                          child: Center(
-                            child: Text(
-                              widget.status?.trim().isNotEmpty == true
-                                  ? widget.status!
-                                  : _phaseHint,
-                              textAlign: TextAlign.center,
-                              maxLines: 3,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                color: Colors.white70,
-                                fontSize: 12,
-                                height: 1.45,
+                        if (!(widget.demo && _isListening))
+                          Container(
+                            width: double.infinity,
+                            constraints: const BoxConstraints(minHeight: 58),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 16,
+                              vertical: 12,
+                            ),
+                            decoration: BoxDecoration(
+                              color: Colors.white.withValues(alpha: 0.07),
+                              borderRadius: BorderRadius.circular(18),
+                              border: Border.all(color: Colors.white12),
+                            ),
+                            child: Center(
+                              child: Text(
+                                widget.status?.trim().isNotEmpty == true
+                                    ? widget.status!
+                                    : _phaseHint,
+                                textAlign: TextAlign.center,
+                                maxLines: 3,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: Colors.white70,
+                                  fontSize: 12,
+                                  height: 1.45,
+                                ),
                               ),
                             ),
                           ),
-                        ),
                       ],
                     ),
                   ),

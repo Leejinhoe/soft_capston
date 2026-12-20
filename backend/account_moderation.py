@@ -17,6 +17,7 @@ def build_soft_delete_fields(
         "account_id": f"deleted_{user_id}",
         "account_status": "deleted",
         "nickname": DELETED_NICKNAME,
+        "birth": None,
         "email": None,
         "phone": None,
         "address": None,

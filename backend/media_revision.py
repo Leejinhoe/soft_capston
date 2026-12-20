@@ -20,7 +20,7 @@ def render_revision(root):
     files.extend(backend / name for name in (
         'hf_video_provider.py', 'media_compositor.py', 'character_assets.py',
         'background_assets.py', 'story_background_pack.py',
-        'motion_policy.py', 'media_quality_gate.py', 'cloudflare_character.py') if (backend / name).exists())
+        'motion_policy.py', 'media_quality_gate.py') if (backend / name).exists())
     digest = hashlib.sha256()
     for path in sorted(files):
         stat = path.stat()

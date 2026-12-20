@@ -12,6 +12,12 @@ ROLE_PRIORITY = (
 )
 
 NON_CHARACTER_ROLES = {"key_item", "item", "artifact", "location", "setting"}
+HERO_ROLES = {"hero", "protagonist", "heroine", "main_character", "main character", "주인공", "주역"}
+STORY_ROLE_KEYS = set(ROLE_PRIORITY) | HERO_ROLES | NON_CHARACTER_ROLES | {
+    "princess", "prince", "mentor", "helper", "warrior", "explorer", "guardian",
+    "mage", "fairy", "villain", "rival", "구출 대상", "동료", "안내자", "조력자",
+    "적대자", "라이벌", "공주", "왕자", "요정", "전사", "탐험가", "수호자", "마법사",
+}
 
 _QUOTED_NAME_PATTERN = re.compile(r"['\"\u2018\u2019\u201c\u201d]([^'\"\u2018\u2019\u201c\u201d]+)['\"\u2018\u2019\u201c\u201d]")
 
@@ -64,7 +70,9 @@ def normalize_story_characters(value: Any) -> Dict[str, str]:
 
     normalized: Dict[str, str] = {}
     for raw_role, raw_description in value.items():
-        role = str(raw_role).strip().lower()
+        role = str(raw_role).strip()
+        if role.lower() in STORY_ROLE_KEYS:
+            role = role.lower()
         description = str(raw_description).strip()
         if not role or not description:
             continue
@@ -79,6 +87,44 @@ def extract_character_name(description: str) -> str:
 
     compact = " ".join(description.split())
     return compact[:40]
+
+
+def story_character_definitions(characters: Any) -> List[Dict[str, str]]:
+    normalized = normalize_story_characters(characters)
+    entries = [
+        {
+            "source_key": key,
+            "role": "hero" if key.lower() in HERO_ROLES else key,
+            "name": extract_character_name(description if key.lower() in STORY_ROLE_KEYS else key),
+            "source_description": description,
+        }
+        for key, description in normalized.items()
+        if key.lower() not in NON_CHARACTER_ROLES
+    ]
+    # The app treats the first supplied character as the hero when no role is given.
+    if entries and not any(entry["role"] == "hero" for entry in entries):
+        entries[0]["role"] = "hero"
+    return sorted(
+        entries,
+        key=lambda entry: ROLE_PRIORITY.index(entry["role"])
+        if entry["role"] in ROLE_PRIORITY else len(ROLE_PRIORITY),
+    )
+
+
+def normalize_persisted_story_cast(cast: List[Dict[str, Any]], characters: Any) -> List[Dict[str, Any]]:
+    definitions = story_character_definitions(characters)
+    by_source = {entry["source_key"].lower(): entry for entry in definitions}
+    by_role = {entry["role"].lower(): entry for entry in definitions}
+    normalized = []
+    for member in cast:
+        updated = dict(member)
+        role = str(member.get("role") or "").strip().lower()
+        definition = by_source.get(role) or by_role.get(role)
+        if definition and definition["source_key"].lower() not in STORY_ROLE_KEYS:
+            updated["role"] = definition["role"]
+            updated["name"] = definition["name"]
+        normalized.append(updated)
+    return normalized
 
 
 def _profile_key(profile: Dict[str, Any]) -> str:
@@ -213,20 +259,13 @@ def build_story_cast(
     }
     profiles_by_key = {_profile_key(profile): profile for profile in available}
 
-    roles = [role for role in ROLE_PRIORITY if role in normalized]
-    roles.extend(
-        sorted(
-            role
-            for role in set(normalized).difference(roles)
-            if role not in NON_CHARACTER_ROLES
-        )
-    )
     unused_keys = {_profile_key(profile) for profile in available}
     cast: List[Dict[str, Any]] = []
 
-    for role in roles:
-        description = normalized[role]
-        override_key = overrides.get(role)
+    for entry in story_character_definitions(normalized):
+        role = entry["role"]
+        description = entry["source_description"]
+        override_key = overrides.get(role.lower()) or overrides.get(entry["source_key"].lower())
         profile = profiles_by_key.get(override_key)
         is_user_selected = profile is not None
         if profile is None:
@@ -247,7 +286,7 @@ def build_story_cast(
         cast.append(
             {
                 "role": role,
-                "name": extract_character_name(description),
+                "name": entry["name"],
                 "source_description": description,
                 "character_key": character_key,
                 "profile_name": profile.get("name"),
